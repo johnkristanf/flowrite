@@ -1,9 +1,7 @@
 from routers.auth import router as auth_router
-from routers.recordings import router as recordings_router
-from routers.drafts import router as drafts_router
+from routers.transcribe import router as transcribe_router
 
 __all__ = [
     "auth_router",
-    "recordings_router",
-    "drafts_router",
+    "transcribe_router",
 ]

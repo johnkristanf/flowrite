@@ -22,7 +22,7 @@ Run from `mobile/`:
 > Note: `mobile/` currently starts from the Expo Router template; adopt and install these standard libraries as features are built rather than introducing competing alternatives.
 
 - **Routing**: `expo-router` file-based routing under `src/app/` with `experiments.typedRoutes` enabled—always use typed routes and path aliases (`@/*` -> `./src/*`, `@/assets/*` -> `./assets/*`).
-- **Styling**: **NativeWind / Tailwind** (with `src/global.css` and theme tokens in `src/constants/theme.ts`). Avoid adding a second component/CSS-in-JS framework.
+- **Styling**: **NativeWind / Tailwind** (with `src/global.css` and theme tokens in `src/constants/theme.ts`), using Flowrite's `blue-500` (`#3B82F6`) primary accent and `white` (`#FFFFFF`) surface palette. Avoid adding a second component/CSS-in-JS framework.
 - **Client UI State**: **Zustand** for ephemeral editor state, recording controls, and persistent local/offline recording upload queue.
 - **Server State & API**: **TanStack Query** over a single typed HTTP client targeting FastAPI `/api/v1/*` with `Authorization: Bearer <supabase_jwt>`.
 - **Auth**: Supabase Auth (Google sign-in) on client; store sessions securely and pass the access token to the server.

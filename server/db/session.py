@@ -9,6 +9,10 @@ from db.utils import normalize_database_url
 def _build_engine():
     url = normalize_database_url(settings.DATABASE_URL)
 
+    # ponytail: sqlite branch for isolated pytest without live Postgres
+    if url.startswith("sqlite"):
+        return create_engine(url, connect_args={"check_same_thread": False})
+
     # Supabase Postgres best practices (PgBouncer transaction mode):
     # - pool_size: 5 (safe connection limit for serverless/app instances)
     # - max_overflow: 10 (burst headroom)

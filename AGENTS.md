@@ -16,6 +16,7 @@ Read the sub-project guide before editing inside `mobile/` ([mobile/AGENTS.md](m
 - **AI refinement is strictly opt-in**: Users must always be able to save, structure, and edit raw transcripts or custom-structured drafts without invoking AI.
 - **Immutable source transcript**: `original_transcript` on a draft is preserved as captured and must never be overwritten by AI refinement (`content`), so users can always inspect or revert to their original words.
 - **Authentic voice**: AI prompts live in `server/prompts/` and must preserve the speaker's intent, opinions, and tone without inventing facts or context.
+- **Visual theme**: Primary accent is `blue-500` (`#3B82F6`) paired with a `white` (`#FFFFFF`) surface palette.
 
 ## Canonical Voice-to-Draft Flow
 

@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     # External AI APIs
     DEEPGRAM_API_KEY: str | None = None
     OPENAI_API_KEY: str | None = None
-    OPENAI_MODEL: str = "gpt-4o"
+    OPENAI_MODEL: str = "gpt-6-luna"
 
     # CORS
     BACKEND_CORS_ORIGINS: list[str] = ["*"]
