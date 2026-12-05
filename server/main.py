@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from core.config import settings
 from core.logging import setup_logging
-from routers import auth_router, transcribe_router
+from routers import auth_router, drafts_router, linkedin_router, transcribe_router
 
 setup_logging()
 
@@ -29,6 +29,8 @@ app.add_middleware(
 )
 
 app.include_router(auth_router, prefix=settings.API_V1_STR)
+app.include_router(drafts_router, prefix=settings.API_V1_STR)
+app.include_router(linkedin_router, prefix=settings.API_V1_STR)
 app.include_router(transcribe_router, prefix=settings.API_V1_STR)
 
 

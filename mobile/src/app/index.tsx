@@ -2,6 +2,7 @@
  * Flowrite — Voice Studio
  *
  * Hold mic to record, release to transcribe at cursor position.
+ * Share button (top-right) → LinkedIn preview modal → publish.
  */
 
 import Ionicons from '@expo/vector-icons/Ionicons';
@@ -12,6 +13,9 @@ import {
   AudioModule,
 } from 'expo-audio';
 import * as Clipboard from 'expo-clipboard';
+import * as Linking from 'expo-linking';
+import * as SecureStore from 'expo-secure-store';
+import * as WebBrowser from 'expo-web-browser';
 import { useEffect, useRef, useState, useCallback, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
@@ -19,6 +23,7 @@ import {
   Animated,
   Image,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -30,8 +35,14 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { useAuth } from '@/hooks/use-auth';
+import { OnboardingWizard } from '@/components/onboarding-wizard';
+import { SignInScreen } from '@/components/sign-in-screen';
 import { useRecordingStore } from '@/store/recording-store';
-import { transcribeAudio } from '@/lib/api';
+import { getSupabaseAccessToken } from '@/lib/auth';
+import { useCreateDraft, useUpdateDraft } from '@/hooks/api/drafts';
+import { useConnectLinkedIn, useLinkedInStatus, usePublishToLinkedIn } from '@/hooks/api/linkedin';
+import { useTranscribeAudio } from '@/hooks/api/transcription';
 
 // ─── Palette ──────────────────────────────────────────────────────────────────
 const C = {
@@ -44,6 +55,8 @@ const C = {
   rule:        '#E2E8F0',
   placeholder: '#94A3B8',
   error:       '#DC2626',
+  linkedIn:    '#0A66C2',
+  overlay:     'rgba(0,0,0,0.45)',
 } as const;
 
 type Selection = { start: number; end: number };
@@ -138,8 +151,184 @@ function AudioWave({ level }: { level: number }) {
   );
 }
 
+// ─── LinkedIn Preview Modal ───────────────────────────────────────────────────
+type LinkedInModalProps = {
+  visible: boolean;
+  initialContent: string;
+  onClose: () => void;
+  onPublished?: (publishedContent: string) => void;
+};
+
+function LinkedInModal({ visible, initialContent, onClose, onPublished }: LinkedInModalProps) {
+  // key prop on the parent forces a fresh mount (and fresh state) each time the modal opens,
+  // so we never need to call setState inside an effect to sync initialContent.
+  const [content, setContent] = useState(initialContent);
+  const publishMutation = usePublishToLinkedIn();
+
+  const charCount = content.length;
+  const overLimit = charCount > 3000; // LinkedIn post limit
+  const publishing = publishMutation.isPending;
+
+  const handlePublish = useCallback(async () => {
+    if (!content.trim() || overLimit) return;
+    try {
+      const { post_url } = await publishMutation.mutateAsync(content);
+      onPublished?.(content);
+      onClose();
+      Alert.alert(
+        'Published!',
+        'Your post is live on LinkedIn.',
+        [
+          { text: 'View Post', onPress: () => void Linking.openURL(post_url) },
+          { text: 'OK' },
+        ],
+      );
+    } catch (err) {
+      Alert.alert('Publish failed', err instanceof Error ? err.message : 'Unknown error');
+    }
+  }, [content, onClose, onPublished, overLimit, publishMutation]);
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      transparent
+      onRequestClose={onClose}
+    >
+      <View style={styles.modalOverlay}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalSheet}
+        >
+          {/* Header */}
+          <View style={styles.modalHeader}>
+            <TouchableOpacity onPress={onClose} hitSlop={12} accessibilityLabel="Close">
+              <Ionicons name="close" size={22} color={C.ink} />
+            </TouchableOpacity>
+            <View style={styles.modalTitleRow}>
+              <Ionicons name="logo-linkedin" size={18} color={C.linkedIn} />
+              <Text style={styles.modalTitle}>Preview LinkedIn Post</Text>
+            </View>
+            <TouchableOpacity
+              onPress={() => void handlePublish()}
+              disabled={publishing || overLimit || !content.trim()}
+              accessibilityLabel="Publish to LinkedIn"
+              style={[
+                styles.publishBtn,
+                (publishing || overLimit || !content.trim()) && styles.publishBtnDisabled,
+              ]}
+            >
+              {publishing
+                ? <ActivityIndicator color="#fff" size="small" />
+                : <Text style={styles.publishBtnText}>Post</Text>
+              }
+            </TouchableOpacity>
+          </View>
+
+          {/* Editable preview */}
+          <ScrollView style={styles.modalBody} keyboardShouldPersistTaps="handled">
+            <TextInput
+              style={styles.modalTextInput}
+              value={content}
+              onChangeText={setContent}
+              multiline
+              scrollEnabled={false}
+              textAlignVertical="top"
+              placeholder="Your LinkedIn post…"
+              placeholderTextColor={C.placeholder}
+              selectionColor={C.linkedIn}
+              autoFocus
+            />
+          </ScrollView>
+
+          {/* Char count */}
+          <View style={styles.modalFooter}>
+            <Text style={[styles.charCount, overLimit && styles.charCountOver]}>
+              {charCount} / 3000
+            </Text>
+          </View>
+        </KeyboardAvoidingView>
+      </View>
+    </Modal>
+  );
+}
+
 // ─── Main Screen ──────────────────────────────────────────────────────────────
-export default function VoiceStudio() {
+function onboardingStorageKey(userId: string): string {
+  return `flowrite_onboarding_v1_${userId}`;
+}
+
+export default function HomeScreen() {
+  const { session, loading } = useAuth();
+  const userId = session?.user.id ?? null;
+  const [onboarding, setOnboarding] = useState<{
+    checkedUserId: string | null;
+    completed: boolean;
+  }>({ checkedUserId: null, completed: false });
+
+  useEffect(() => {
+    if (!userId) return;
+    let active = true;
+
+    const loadStatus = async () => {
+      try {
+        const key = onboardingStorageKey(userId);
+        const value =
+          Platform.OS === 'web'
+            ? typeof window !== 'undefined'
+              ? window.localStorage.getItem(key)
+              : '1'
+            : await SecureStore.getItemAsync(key);
+        if (active) {
+          setOnboarding({ checkedUserId: userId, completed: value === '1' });
+        }
+      } catch {
+        if (active) {
+          setOnboarding({ checkedUserId: userId, completed: true });
+        }
+      }
+    };
+
+    void loadStatus();
+    return () => {
+      active = false;
+    };
+  }, [userId]);
+
+  const completeOnboarding = useCallback(() => {
+    if (!userId) return;
+    setOnboarding({ checkedUserId: userId, completed: true });
+    const key = onboardingStorageKey(userId);
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(key, '1');
+      }
+    } else {
+      void SecureStore.setItemAsync(key, '1').catch(() => {});
+    }
+  }, [userId]);
+
+  if (loading || (userId !== null && onboarding.checkedUserId !== userId)) {
+    return (
+      <View style={styles.loadingRoot}>
+        <ActivityIndicator size="small" color={C.blueAccent} />
+      </View>
+    );
+  }
+
+  if (!session) {
+    return <SignInScreen />;
+  }
+
+  if (!onboarding.completed) {
+    return <OnboardingWizard onComplete={completeOnboarding} />;
+  }
+
+  return <VoiceStudio />;
+}
+
+function VoiceStudio() {
+  const { user, signInWithGoogle, signOut } = useAuth();
   const insets = useSafeAreaInsets();
   const recorder = useAudioRecorder({
     ...RecordingPresets.HIGH_QUALITY,
@@ -148,19 +337,120 @@ export default function VoiceStudio() {
   const recorderState = useAudioRecorderState(recorder, 100);
 
   const { status, error, setStatus, setError, reset } = useRecordingStore();
+  const transcribeMutation = useTranscribeAudio();
+  const { mutateAsync: createDraft } = useCreateDraft();
+  const { mutateAsync: updateDraft } = useUpdateDraft();
+  const linkedInStatusQuery = useLinkedInStatus(user?.id);
+  const connectLinkedInMutation = useConnectLinkedIn();
 
   const [text, setText] = useState('');
   const [cursorSnapshot, setCursorSnapshot] = useState<Selection>({ start: 0, end: 0 });
+  const [linkedInModalVisible, setLinkedInModalVisible] = useState(false);
+  const [draftId, setDraftId] = useState<string | null>(null);
+  const [lastSavedText, setLastSavedText] = useState('');
+  const [isSavingDraft, setIsSavingDraft] = useState(false);
+  const shareLoading = linkedInStatusQuery.isFetching || connectLinkedInMutation.isPending;
 
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const textRef = useRef('');
   const selectionRef = useRef<Selection>({ start: 0, end: 0 });
   const holdingRef = useRef(false); // guards async start against quick release
   const startedRef = useRef(false); // true once recorder.record() has started
+  const draftIdRef = useRef<string | null>(null);
+  const lastSavedTextRef = useRef('');
+  const originalTranscriptRef = useRef('');
+  const draftSessionRef = useRef(0);
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveInFlightRef = useRef<Promise<void> | null>(null);
 
   useEffect(() => {
     textRef.current = text;
   }, [text]);
+
+  const cancelPendingAutoSave = useCallback(() => {
+    if (autoSaveTimerRef.current !== null) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }, []);
+
+  const persistDraft = useCallback(
+    async (showErrorAlert: boolean) => {
+      cancelPendingAutoSave();
+      if (saveInFlightRef.current) {
+        await saveInFlightRef.current;
+        if (!textRef.current.trim() || textRef.current === lastSavedTextRef.current) {
+          return;
+        }
+      }
+
+      const run = (async () => {
+        setIsSavingDraft(true);
+        try {
+          while (true) {
+            const snapshot = textRef.current;
+            if (!snapshot.trim() || snapshot === lastSavedTextRef.current) {
+              break;
+            }
+            const sessionAtStart = draftSessionRef.current;
+            const currentId = draftIdRef.current;
+            const saved = currentId
+              ? await updateDraft({
+                  draftId: currentId,
+                  payload: { content: snapshot, status: 'draft' },
+                })
+              : await createDraft({
+                  content: snapshot,
+                  original_transcript: originalTranscriptRef.current || snapshot,
+                });
+
+            if (draftSessionRef.current !== sessionAtStart) {
+              break;
+            }
+            draftIdRef.current = saved.id;
+            setDraftId(saved.id);
+            lastSavedTextRef.current = snapshot;
+            setLastSavedText(snapshot);
+            if (textRef.current === lastSavedTextRef.current) {
+              break;
+            }
+          }
+        } finally {
+          setIsSavingDraft(false);
+          saveInFlightRef.current = null;
+        }
+      })();
+
+      saveInFlightRef.current = run;
+      try {
+        await run;
+      } catch (err) {
+        if (showErrorAlert) {
+          Alert.alert(
+            'Save draft failed',
+            err instanceof Error ? err.message : 'Unknown error',
+          );
+        }
+      }
+    },
+    [cancelPendingAutoSave, createDraft, updateDraft],
+  );
+
+  // Auto-save draft 1 second after any content change.
+  useEffect(() => {
+    cancelPendingAutoSave();
+    if (status === 'recording' || status === 'transcribing') return;
+    if (!text.trim() || text === lastSavedText) return;
+
+    autoSaveTimerRef.current = setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      void persistDraft(false);
+    }, 1000);
+
+    return () => {
+      cancelPendingAutoSave();
+    };
+  }, [cancelPendingAutoSave, lastSavedText, persistDraft, status, text]);
 
   // Normalize dBFS metering (-60..0) -> 0.2..1.0
   const audioLevel =
@@ -180,7 +470,13 @@ export default function VoiceStudio() {
         setStatus('done');
         return;
       }
-      const { transcript } = await transcribeAudio(uri);
+      const { transcript, raw_transcript } = await transcribeMutation.mutateAsync(uri);
+      const rawChunk = raw_transcript?.trim();
+      if (rawChunk) {
+        originalTranscriptRef.current = originalTranscriptRef.current
+          ? `${originalTranscriptRef.current} ${rawChunk}`
+          : rawChunk;
+      }
       // Preserve intentional leading newlines (e.g. "\n- item") while trimming edges.
       const clean = transcript?.replace(/^[ \t]+|\s+$/g, '');
       if (clean) {
@@ -202,7 +498,7 @@ export default function VoiceStudio() {
       setError(err instanceof Error ? err.message : 'Transcription failed');
       setStatus('error');
     }
-  }, [recorder, setError, setStatus]);
+  }, [recorder, setError, setStatus, transcribeMutation]);
 
   // ── Hold Start ──
   const handlePressIn = useCallback(async () => {
@@ -250,12 +546,19 @@ export default function VoiceStudio() {
   // ── Clear / Copy ──
   const clearAll = useCallback(() => {
     if (status === 'recording' || status === 'transcribing') return;
+    cancelPendingAutoSave();
+    draftSessionRef.current += 1;
+    draftIdRef.current = null;
+    lastSavedTextRef.current = '';
+    originalTranscriptRef.current = '';
+    setDraftId(null);
+    setLastSavedText('');
     reset();
     textRef.current = '';
     setText('');
     selectionRef.current = { start: 0, end: 0 };
     setCursorSnapshot({ start: 0, end: 0 });
-  }, [reset, status]);
+  }, [cancelPendingAutoSave, reset, status]);
 
   const copyText = useCallback(async () => {
     if (!text) return;
@@ -263,10 +566,105 @@ export default function VoiceStudio() {
     Alert.alert('Copied', 'Text copied to clipboard.');
   }, [text]);
 
+  // ── Account ──
+  const handleAccountPress = useCallback(() => {
+    const meta = (user?.user_metadata ?? {}) as Record<string, unknown>;
+    const fullName = typeof meta.full_name === 'string' ? meta.full_name : null;
+    const label = user?.email ?? fullName ?? 'Signed in';
+
+    const performSignOut = () => {
+      void signOut().catch((err: unknown) => {
+        Alert.alert('Sign out failed', err instanceof Error ? err.message : 'Unknown error');
+      });
+    };
+
+    if (Platform.OS === 'web') {
+      if (globalThis.confirm(`Sign out of ${label}?`)) {
+        performSignOut();
+      }
+      return;
+    }
+
+    Alert.alert(label, 'Signed in with Google', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Sign out', style: 'destructive', onPress: performSignOut },
+    ]);
+  }, [signOut, user]);
+
+  // ── Share → LinkedIn ──
+  const handleShare = useCallback(async () => {
+    const busy = status === 'recording' || status === 'transcribing';
+    if (!textRef.current || busy) return;
+    try {
+      let bearerToken = await getSupabaseAccessToken();
+      if (!bearerToken) {
+        const nextSession = await signInWithGoogle();
+        if (!nextSession) return;
+        bearerToken = nextSession.access_token;
+      }
+
+      const { data: connection } = await linkedInStatusQuery.refetch({ throwOnError: true });
+      if (!connection) throw new Error('Could not check LinkedIn connection status');
+      const { connected } = connection;
+      if (!connected) {
+        const appRedirectUri =
+          Platform.OS === 'web' && typeof window !== 'undefined'
+            ? window.location.origin
+            : Linking.createURL('/');
+        const authUrl = await connectLinkedInMutation.mutateAsync(appRedirectUri);
+        if (Platform.OS === 'web' && typeof window !== 'undefined') {
+          window.location.assign(authUrl);
+          return;
+        }
+        const result = await WebBrowser.openAuthSessionAsync(authUrl, appRedirectUri);
+        if (result.type !== 'success') return;
+        const refreshed = await linkedInStatusQuery.refetch({ throwOnError: true });
+        if (refreshed.data?.connected) {
+          setLinkedInModalVisible(true);
+        }
+        return;
+      }
+      setLinkedInModalVisible(true);
+    } catch (err) {
+      Alert.alert('LinkedIn unavailable', err instanceof Error ? err.message : 'Unknown error');
+    }
+  }, [connectLinkedInMutation, linkedInStatusQuery, signInWithGoogle, status]);
+
+  const meta = (user?.user_metadata ?? {}) as Record<string, unknown>;
+  const avatarUrl =
+    typeof meta.avatar_url === 'string'
+      ? meta.avatar_url
+      : typeof meta.picture === 'string'
+        ? meta.picture
+        : null;
+  const accountInitial = (
+    (typeof meta.full_name === 'string' ? meta.full_name : null) ??
+    user?.email ??
+    'F'
+  )
+    .trim()
+    .charAt(0)
+    .toUpperCase();
+
   const isRecording = status === 'recording';
   const isBusy      = isRecording || status === 'transcribing';
   const canCopy     = Boolean(text) && !isBusy;
   const canClear    = Boolean(text) && !isBusy;
+  const canShare    = Boolean(text) && !isBusy;
+  const isDraftSaved = draftId !== null && text === lastSavedText && Boolean(text.trim());
+  const canSaveDraft = Boolean(text.trim()) && !isBusy && !isSavingDraft && !isDraftSaved;
+
+  const handleDraftPublished = useCallback(
+    (publishedContent: string) => {
+      const currentId = draftIdRef.current;
+      if (!currentId) return;
+      void updateDraft({
+        draftId: currentId,
+        payload: { content: publishedContent, status: 'published' },
+      }).catch(() => {});
+    },
+    [updateDraft],
+  );
 
   const selStart = Math.max(0, Math.min(cursorSnapshot.start, text.length));
   const selEnd   = Math.max(selStart, Math.min(cursorSnapshot.end, text.length));
@@ -287,6 +685,72 @@ export default function VoiceStudio() {
             style={styles.brandIcon}
           />
           <Text style={styles.brand}>Flowrite</Text>
+        </View>
+
+        {/* Header actions — top-right */}
+        <View style={styles.headerActions}>
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => void persistDraft(true)}
+            disabled={!canSaveDraft}
+            hitSlop={8}
+            accessibilityLabel="Save as draft"
+            style={[
+              styles.draftBtn,
+              isDraftSaved && styles.draftBtnSaved,
+              !canSaveDraft && !isDraftSaved && !isSavingDraft && styles.draftBtnDisabled,
+            ]}
+          >
+            {isSavingDraft ? (
+              <>
+                <ActivityIndicator size="small" color={C.ink} />
+                <Text style={styles.draftBtnText}>Saving…</Text>
+              </>
+            ) : isDraftSaved ? (
+              <>
+                <Ionicons name="checkmark" size={14} color={C.bluePressed} />
+                <Text style={styles.draftBtnTextSaved}>Saved</Text>
+              </>
+            ) : (
+              <Text style={[styles.draftBtnText, !canSaveDraft && styles.disabledText]}>
+                Save draft
+              </Text>
+            )}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => void handleShare()}
+            disabled={!canShare || shareLoading}
+            hitSlop={8}
+            accessibilityLabel="Share to LinkedIn"
+            style={[styles.shareBtn, (!canShare || shareLoading) && styles.shareBtnDisabled]}
+          >
+            {shareLoading
+              ? <ActivityIndicator size="small" color={C.linkedIn} />
+              : (
+                <>
+                  <Ionicons name="logo-linkedin" size={16} color={canShare ? C.linkedIn : C.muted} />
+                  <Text style={[styles.shareBtnText, !canShare && styles.disabledText]}>Share</Text>
+                </>
+              )
+            }
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={handleAccountPress}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Account options"
+            style={styles.avatarBtn}
+          >
+            {avatarUrl ? (
+              <Image source={{ uri: avatarUrl }} style={styles.avatarImg} />
+            ) : (
+              <Text style={styles.avatarInitial}>{accountInitial}</Text>
+            )}
+          </TouchableOpacity>
         </View>
       </View>
 
@@ -359,7 +823,7 @@ export default function VoiceStudio() {
         <TouchableOpacity
           activeOpacity={0.75}
           style={[styles.dockSecondary, !canCopy && styles.dockSecondaryDisabled]}
-          onPress={copyText}
+          onPress={() => void copyText()}
           disabled={!canCopy}
           hitSlop={8}
           accessibilityLabel="Copy transcript"
@@ -372,7 +836,7 @@ export default function VoiceStudio() {
 
         {/* Hold-to-record rounded mic button */}
         <Pressable
-          onPressIn={handlePressIn}
+          onPressIn={() => void handlePressIn()}
           onPressOut={handlePressOut}
           disabled={status === 'transcribing'}
           pressRetentionOffset={{ top: 40, left: 40, right: 40, bottom: 40 }}
@@ -416,12 +880,27 @@ export default function VoiceStudio() {
           </Text>
         </TouchableOpacity>
       </View>
+
+      {/* ── LinkedIn Preview Modal ── */}
+      <LinkedInModal
+        key={linkedInModalVisible ? 'open' : 'closed'}
+        visible={linkedInModalVisible}
+        initialContent={text}
+        onClose={() => setLinkedInModalVisible(false)}
+        onPublished={handleDraftPublished}
+      />
     </KeyboardAvoidingView>
   );
 }
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
+  loadingRoot: {
+    flex: 1,
+    backgroundColor: C.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   root: {
     flex: 1,
     backgroundColor: C.surface,
@@ -431,10 +910,65 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     paddingHorizontal: 20,
     paddingVertical: 14,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: C.rule,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  draftBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: C.rule,
+    backgroundColor: C.surface,
+  },
+  draftBtnSaved: {
+    borderColor: C.blueRing,
+    backgroundColor: '#EFF6FF',
+  },
+  draftBtnDisabled: {
+    opacity: 0.4,
+  },
+  draftBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: C.ink,
+  },
+  draftBtnTextSaved: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: C.bluePressed,
+  },
+  avatarBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: C.rule,
+    backgroundColor: '#EFF6FF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  avatarImg: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+  },
+  avatarInitial: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: C.bluePressed,
   },
   brand: {
     fontSize: 20,
@@ -451,6 +985,25 @@ const styles = StyleSheet.create({
     width: 28,
     height: 28,
     borderRadius: 6,
+  },
+  shareBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: C.linkedIn,
+  },
+  shareBtnDisabled: {
+    borderColor: C.rule,
+    opacity: 0.4,
+  },
+  shareBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: C.linkedIn,
   },
 
   // Canvas
@@ -573,5 +1126,78 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: C.error,
     fontWeight: '500',
+  },
+
+  // LinkedIn modal
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: C.overlay,
+    justifyContent: 'flex-end',
+  },
+  modalSheet: {
+    backgroundColor: C.surface,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    maxHeight: '85%',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: C.rule,
+  },
+  modalTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  modalTitle: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: C.ink,
+  },
+  publishBtn: {
+    backgroundColor: C.linkedIn,
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+    borderRadius: 999,
+    minWidth: 54,
+    alignItems: 'center',
+  },
+  publishBtnDisabled: {
+    opacity: 0.4,
+  },
+  publishBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  modalBody: {
+    padding: 16,
+  },
+  modalTextInput: {
+    fontSize: 16,
+    lineHeight: 24,
+    color: C.ink,
+    minHeight: 160,
+    textAlignVertical: 'top',
+  },
+  modalFooter: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: C.rule,
+    alignItems: 'flex-end',
+  },
+  charCount: {
+    fontSize: 12,
+    color: C.muted,
+  },
+  charCountOver: {
+    color: C.error,
+    fontWeight: '600',
   },
 });

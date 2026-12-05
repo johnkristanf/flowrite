@@ -25,6 +25,12 @@ In the output, you'll find options to open the app in a
 
 You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
 
+## API and server state
+
+API domains have separate class-based services under `src/lib/api/`. Use the
+domain hooks under `src/hooks/api/` for TanStack Query queries and mutations;
+the root layout provides the shared `QueryClient`.
+
 ## Get a fresh project
 
 When you're ready, run:

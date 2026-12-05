@@ -24,12 +24,19 @@ class Settings(BaseSettings):
     # Storage & Uploads
     UPLOAD_DIR: str = "uploads"
 
-    # Supabase (Secret Key for server, Publishable Key for client)
+    # Supabase (sb_secret_... for server, sb_publishable_... for client/fallback)
     SUPABASE_URL: str | None = None
     SUPABASE_SECRET_KEY: str | None = None
     SUPABASE_PUBLISHABLE_KEY: str | None = None
-    SUPABASE_JWT_SECRET: str | None = None  # Dashboard → Settings → API → JWT Secret
     SUPABASE_STORAGE_BUCKET: str = "recordings"
+
+    # LinkedIn OAuth and token encryption
+    LINKEDIN_CLIENT_ID: str | None = None
+    LINKEDIN_CLIENT_SECRET: str | None = None
+    LINKEDIN_REDIRECT_URI: str | None = None
+    LINKEDIN_APP_REDIRECT_URI: str = "flowrite://"
+    LINKEDIN_TOKEN_ENCRYPTION_KEY: str | None = None
+    LINKEDIN_API_VERSION: str = "202611"
 
     @property
     def supabase_secret(self) -> str | None:

@@ -48,6 +48,7 @@ server/
 ├── .env.example          # Environment variable template
 ├── alembic/              # Database migrations
 │   └── versions/
+├── constants/            # Domain constants (auth, LinkedIn, transcription)
 ├── core/                 # App configuration & utilities
 │   ├── config.py         # Settings (pydantic-settings)
 │   ├── security.py       # JWT / Supabase token verification
@@ -92,3 +93,24 @@ server/
 | `POST` | `/api/v1/drafts` | Create draft from transcript |
 | `PATCH` | `/api/v1/drafts/{id}` | Update draft |
 | `DELETE` | `/api/v1/drafts/{id}` | Delete draft |
+| `POST` | `/api/v1/linkedin/connect` | Start per-user LinkedIn OAuth |
+| `GET` | `/api/v1/linkedin/callback` | Complete LinkedIn OAuth |
+| `GET` | `/api/v1/linkedin/status` | Check LinkedIn connection |
+| `POST` | `/api/v1/publish/linkedin` | Publish a text post |
+
+## LinkedIn setup
+
+Set `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (`sb_secret_...`, or `SUPABASE_PUBLISHABLE_KEY` `sb_publishable_...`) for access-token verification.
+Configure LinkedIn OAuth with the `openid`, `profile`, and `w_member_social` scopes.
+Register `LINKEDIN_REDIRECT_URI` exactly in the LinkedIn Developer Portal.
+Enable Google in Supabase Auth and allow the mobile redirect URI `flowrite:///`.
+Generate `LINKEDIN_TOKEN_ENCRYPTION_KEY` with:
+
+```bash
+uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Set `LINKEDIN_APP_REDIRECT_URI` to the app's registered `flowrite://` scheme.
+Apply the migration with `uv run alembic upgrade head`.
+The mobile app needs `EXPO_PUBLIC_SUPABASE_URL` and
+`EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY` to sign in with Google.

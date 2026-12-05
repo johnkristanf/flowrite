@@ -2,6 +2,7 @@ import logging
 
 from deepgram import AsyncDeepgramClient
 
+from constants.transcription import DEEPGRAM_MODEL
 from core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -16,7 +17,7 @@ class TranscriptionService:
             client = AsyncDeepgramClient(api_key=settings.DEEPGRAM_API_KEY)
             response = await client.listen.v1.media.transcribe_file(
                 request=audio_bytes,
-                model="nova-3",
+                model=DEEPGRAM_MODEL,
                 smart_format=True,
                 punctuate=True,
             )

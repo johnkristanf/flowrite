@@ -1,0 +1,2 @@
+DEFAULT_AUDIO_CONTENT_TYPE = "audio/mp4"
+DEEPGRAM_MODEL = "nova-3"
