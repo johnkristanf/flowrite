@@ -27,6 +27,10 @@
         "android.permission.RECORD_AUDIO",
         "android.permission.MODIFY_AUDIO_SETTINGS",
         "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
       ]
     },
@@ -72,6 +76,12 @@
         "projectId": "29596d6d-cb96-4745-a5b4-9a058dcac45a"
       }
     },
-    "owner": "johnkristan01"
+    "owner": "johnkristan01",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/29596d6d-cb96-4745-a5b4-9a058dcac45a"
+    }
   }
 }
