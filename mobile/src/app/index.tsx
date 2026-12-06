@@ -13,6 +13,7 @@ import {
   AudioModule,
 } from 'expo-audio';
 import * as Clipboard from 'expo-clipboard';
+import * as ImagePicker from 'expo-image-picker';
 import * as Linking from 'expo-linking';
 import * as SecureStore from 'expo-secure-store';
 import { useRouter } from 'expo-router';
@@ -53,7 +54,13 @@ import {
   useNotes,
   useUpdateNote,
 } from '@/hooks/api/notes';
-import { useConnectLinkedIn, useLinkedInStatus, usePublishToLinkedIn } from '@/hooks/api/linkedin';
+import type { LinkedInMediaAsset } from '@/lib/api/linkedin';
+import {
+  useConnectLinkedIn,
+  useLinkedInStatus,
+  usePublishToLinkedIn,
+  useUploadLinkedInMedia,
+} from '@/hooks/api/linkedin';
 import { useTranscribeAudio } from '@/hooks/api/transcription';
 
 // ─── Palette ──────────────────────────────────────────────────────────────────
@@ -200,6 +207,65 @@ function TranscribingDots() {
 }
 
 // ─── LinkedIn Preview Modal ───────────────────────────────────────────────────
+const SUPPORTED_LINKEDIN_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'video/mp4',
+]);
+
+function normalizePickedMedia(
+  picked: ImagePicker.ImagePickerAsset,
+): { asset: LinkedInMediaAsset; durationMs: number | null } {
+  const rawMime = (picked.mimeType ?? picked.file?.type ?? '').split(';')[0].trim().toLowerCase();
+  const fileName = picked.fileName ?? picked.file?.name ?? '';
+  const ext = (fileName || picked.uri).split('?')[0].split('.').pop()?.toLowerCase() ?? '';
+  const inferredMime =
+    rawMime === 'image/jpg'
+      ? 'image/jpeg'
+      : rawMime ||
+        (ext === 'png'
+          ? 'image/png'
+          : ext === 'gif'
+            ? 'image/gif'
+            : ext === 'mp4'
+              ? 'video/mp4'
+              : picked.type === 'video'
+                ? 'video/mp4'
+                : 'image/jpeg');
+
+  const isVideo = picked.type === 'video' || inferredMime.startsWith('video/');
+  const mediaType = isVideo ? 'video' : 'image';
+  const fallbackName = isVideo
+    ? `linkedin-video.${ext || 'mp4'}`
+    : `linkedin-image.${ext || (inferredMime === 'image/png' ? 'png' : 'jpg')}`;
+
+  return {
+    asset: {
+      uri: picked.uri,
+      mediaType,
+      mimeType: inferredMime,
+      fileName: fileName || fallbackName,
+      file: picked.file,
+    },
+    durationMs: picked.duration ?? null,
+  };
+}
+
+function formatDurationMs(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+const MAX_LINKEDIN_IMAGES = 20;
+
+type SelectedMediaItem = {
+  asset: LinkedInMediaAsset;
+  durationMs: number | null;
+};
+
 type LinkedInModalProps = {
   visible: boolean;
   initialContent: string;
@@ -211,18 +277,130 @@ function LinkedInModal({ visible, initialContent, onClose, onPublished }: Linked
   // key prop on the parent forces a fresh mount (and fresh state) each time the modal opens,
   // so we never need to call setState inside an effect to sync initialContent.
   const [content, setContent] = useState(initialContent);
+  const [selectedMedia, setSelectedMedia] = useState<SelectedMediaItem[]>([]);
+  const [uploadedMap, setUploadedMap] = useState<Record<string, string>>({});
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(
+    null,
+  );
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  const uploadMediaMutation = useUploadLinkedInMedia();
   const publishMutation = usePublishToLinkedIn();
 
   const charCount = content.length;
   const overLimit = charCount > 3000; // LinkedIn post limit
-  const publishing = publishMutation.isPending;
+  const uploading = uploadProgress !== null || uploadMediaMutation.isPending;
+  const publishing = uploading || publishMutation.isPending;
+  const hasVideo = selectedMedia.some((item) => item.asset.mediaType === 'video');
+  const canAddMoreMedia = !hasVideo && selectedMedia.length < MAX_LINKEDIN_IMAGES;
+
+  const handlePickMedia = useCallback(async () => {
+    if (publishing) return;
+    setModalError(null);
+    try {
+      if (Platform.OS !== 'web') {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!perm.granted) {
+          setModalError('Allow photo library access in Settings to attach media.');
+          return;
+        }
+      }
+
+      const remaining = hasVideo ? 1 : MAX_LINKEDIN_IMAGES - selectedMedia.length;
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: hasVideo ? ['images', 'videos'] : selectedMedia.length > 0 ? ['images'] : ['images', 'videos'],
+        allowsMultipleSelection: true,
+        selectionLimit: Math.max(1, remaining),
+        quality: 0.9,
+        videoExportPreset: ImagePicker.VideoExportPreset.H264_1280x720,
+      });
+      if (result.canceled || !result.assets.length) return;
+
+      const normalized = result.assets.map(normalizePickedMedia);
+      const unsupported = normalized.find(
+        (item) => !SUPPORTED_LINKEDIN_MIMES.has(item.asset.mimeType),
+      );
+      if (unsupported) {
+        setModalError('Unsupported format. Select JPG, PNG, GIF images or MP4 videos.');
+        return;
+      }
+
+      const pickedHasVideo = normalized.some((item) => item.asset.mediaType === 'video');
+      if (pickedHasVideo) {
+        if (normalized.length > 1 || (!hasVideo && selectedMedia.length > 0)) {
+          setModalError('LinkedIn supports either 1 video or up to 20 images per post.');
+          return;
+        }
+        setSelectedMedia([normalized[0]]);
+        return;
+      }
+
+      setSelectedMedia((prev) => {
+        const base = prev.some((item) => item.asset.mediaType === 'video') ? [] : prev;
+        const existingUris = new Set(base.map((item) => item.asset.uri));
+        const nextItems = normalized.filter((item) => !existingUris.has(item.asset.uri));
+        const combined = [...base, ...nextItems];
+        if (combined.length > MAX_LINKEDIN_IMAGES) {
+          setModalError(`LinkedIn allows at most ${MAX_LINKEDIN_IMAGES} images per post.`);
+        }
+        return combined.slice(0, MAX_LINKEDIN_IMAGES);
+      });
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Could not pick media');
+    }
+  }, [hasVideo, publishing, selectedMedia.length]);
+
+  const handleRemoveMediaAt = useCallback(
+    (uri: string) => {
+      if (publishing) return;
+      setSelectedMedia((prev) => prev.filter((item) => item.asset.uri !== uri));
+      setModalError(null);
+    },
+    [publishing],
+  );
 
   const handlePublish = useCallback(async () => {
-    if (!content.trim() || overLimit) return;
+    if (!content.trim() || overLimit || publishing) return;
+    setModalError(null);
     try {
-      const { post_url } = await publishMutation.mutateAsync(content);
+      const nextMap: Record<string, string> = { ...uploadedMap };
+      const pending = selectedMedia.filter((item) => !nextMap[item.asset.uri]);
+
+      if (pending.length > 0) {
+        let done = 0;
+        const total = pending.length;
+        setUploadProgress({ done: 0, total });
+        const uploadedEntries = await Promise.all(
+          pending.map(async (item) => {
+            const uploaded = await uploadMediaMutation.mutateAsync(item.asset);
+            done += 1;
+            setUploadProgress({ done, total });
+            return [item.asset.uri, uploaded.media_urn] as const;
+          }),
+        );
+        for (const [uri, urn] of uploadedEntries) {
+          nextMap[uri] = urn;
+        }
+        setUploadedMap(nextMap);
+      }
+
+      const mediaUrns = selectedMedia.map((item) => nextMap[item.asset.uri]);
+      const { post_url } = await publishMutation.mutateAsync({
+        content,
+        mediaUrns: mediaUrns.length > 0 ? mediaUrns : undefined,
+        mediaTitle:
+          selectedMedia.length === 1 && selectedMedia[0].asset.mediaType === 'video'
+            ? selectedMedia[0].asset.fileName
+            : undefined,
+      });
       onPublished?.(content);
       onClose();
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        if (window.confirm('Your post is live on LinkedIn. Open it now?')) {
+          window.open(post_url, '_blank', 'noopener,noreferrer');
+        }
+        return;
+      }
       Alert.alert(
         'Published!',
         'Your post is live on LinkedIn.',
@@ -232,9 +410,25 @@ function LinkedInModal({ visible, initialContent, onClose, onPublished }: Linked
         ],
       );
     } catch (err) {
-      Alert.alert('Publish failed', err instanceof Error ? err.message : 'Unknown error');
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setModalError(msg);
+      if (Platform.OS !== 'web') {
+        Alert.alert('Publish failed', msg);
+      }
+    } finally {
+      setUploadProgress(null);
     }
-  }, [content, onClose, onPublished, overLimit, publishMutation]);
+  }, [
+    content,
+    onClose,
+    onPublished,
+    overLimit,
+    publishMutation,
+    publishing,
+    selectedMedia,
+    uploadMediaMutation,
+    uploadedMap,
+  ]);
 
   return (
     <Modal
@@ -250,7 +444,12 @@ function LinkedInModal({ visible, initialContent, onClose, onPublished }: Linked
         >
           {/* Header */}
           <View style={styles.modalHeader}>
-            <TouchableOpacity onPress={onClose} hitSlop={12} accessibilityLabel="Close">
+            <TouchableOpacity
+              onPress={onClose}
+              disabled={publishing}
+              hitSlop={12}
+              accessibilityLabel="Close"
+            >
               <Ionicons name="close" size={22} color={C.ink} />
             </TouchableOpacity>
             <View style={styles.modalTitleRow}>
@@ -273,6 +472,12 @@ function LinkedInModal({ visible, initialContent, onClose, onPublished }: Linked
             </TouchableOpacity>
           </View>
 
+          {modalError ? (
+            <View style={styles.modalErrorBanner}>
+              <Text style={styles.modalErrorText}>{modalError}</Text>
+            </View>
+          ) : null}
+
           {/* Editable preview */}
           <ScrollView style={styles.modalBody} keyboardShouldPersistTaps="handled">
             <TextInput
@@ -285,12 +490,127 @@ function LinkedInModal({ visible, initialContent, onClose, onPublished }: Linked
               placeholder="Your LinkedIn post…"
               placeholderTextColor={C.placeholder}
               selectionColor={C.linkedIn}
+              editable={!publishing}
               autoFocus
             />
+
+            {selectedMedia.length === 1 && selectedMedia[0].asset.mediaType === 'video' ? (
+              <View style={styles.mediaPreviewCard}>
+                <View style={styles.mediaVideoRow}>
+                  <View style={styles.mediaVideoIconBox}>
+                    <Ionicons name="videocam" size={20} color={C.linkedIn} />
+                  </View>
+                  <View style={styles.mediaVideoMeta}>
+                    <Text numberOfLines={1} style={styles.mediaVideoName}>
+                      {selectedMedia[0].asset.fileName}
+                    </Text>
+                    <Text style={styles.mediaVideoDetail}>
+                      {selectedMedia[0].durationMs !== null
+                        ? `MP4 video · ${formatDurationMs(selectedMedia[0].durationMs)}`
+                        : 'MP4 video attached'}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => handleRemoveMediaAt(selectedMedia[0].asset.uri)}
+                    disabled={publishing}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel="Remove video attachment"
+                    style={styles.mediaRemoveInlineBtn}
+                  >
+                    <Ionicons name="close" size={18} color={C.muted} />
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : selectedMedia.length === 1 ? (
+              <View style={styles.mediaPreviewCard}>
+                <View style={styles.mediaImageWrap}>
+                  <Image
+                    source={{ uri: selectedMedia[0].asset.uri }}
+                    style={styles.mediaPreviewImage}
+                    resizeMode="cover"
+                  />
+                  <TouchableOpacity
+                    onPress={() => handleRemoveMediaAt(selectedMedia[0].asset.uri)}
+                    disabled={publishing}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel="Remove image attachment"
+                    style={styles.mediaRemoveOverlayBtn}
+                  >
+                    <Ionicons name="close" size={16} color="#FFFFFF" />
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : selectedMedia.length > 1 ? (
+              <View style={styles.mediaGalleryWrap}>
+                <Text style={styles.mediaGalleryCount}>
+                  {selectedMedia.length} / {MAX_LINKEDIN_IMAGES} images
+                </Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.mediaGalleryStrip}
+                >
+                  {selectedMedia.map((item, idx) => (
+                    <View key={item.asset.uri} style={styles.mediaGalleryTile}>
+                      <Image
+                        source={{ uri: item.asset.uri }}
+                        style={styles.mediaGalleryImage}
+                        resizeMode="cover"
+                      />
+                      <View style={styles.mediaGalleryIndexBadge}>
+                        <Text style={styles.mediaGalleryIndexText}>{idx + 1}</Text>
+                      </View>
+                      <TouchableOpacity
+                        onPress={() => handleRemoveMediaAt(item.asset.uri)}
+                        disabled={publishing}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Remove image ${idx + 1}`}
+                        style={styles.mediaGalleryRemoveBtn}
+                      >
+                        <Ionicons name="close" size={14} color="#FFFFFF" />
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+                </ScrollView>
+              </View>
+            ) : null}
           </ScrollView>
 
-          {/* Char count */}
+          {/* Footer */}
           <View style={styles.modalFooter}>
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={() => void handlePickMedia()}
+              disabled={publishing || (!hasVideo && !canAddMoreMedia)}
+              accessibilityRole="button"
+              accessibilityLabel={
+                hasVideo
+                  ? 'Replace video'
+                  : selectedMedia.length > 0
+                    ? 'Add more photos'
+                    : 'Attach photos or video'
+              }
+              style={[
+                styles.mediaAttachBtn,
+                (publishing || (!hasVideo && !canAddMoreMedia)) && styles.mediaAttachBtnDisabled,
+              ]}
+            >
+              <Ionicons name="image-outline" size={18} color={C.ink} />
+              <Text style={styles.mediaAttachBtnText}>
+                {uploadProgress
+                  ? `Uploading ${uploadProgress.done}/${uploadProgress.total}…`
+                  : publishMutation.isPending
+                    ? 'Posting…'
+                    : hasVideo
+                      ? 'Replace video'
+                      : selectedMedia.length > 0
+                        ? `Add photos (${selectedMedia.length}/${MAX_LINKEDIN_IMAGES})`
+                        : 'Photos / Video'}
+              </Text>
+            </TouchableOpacity>
             <Text style={[styles.charCount, overLimit && styles.charCountOver]}>
               {charCount} / 3000
             </Text>
@@ -1762,23 +2082,178 @@ const styles = StyleSheet.create({
   modalBody: {
     padding: 16,
   },
+  modalErrorBanner: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    backgroundColor: '#FEF2F2',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: '#FECACA',
+  },
+  modalErrorText: {
+    fontSize: 13,
+    color: C.error,
+    fontWeight: '500',
+  },
   modalTextInput: {
     fontSize: 16,
     lineHeight: 24,
     color: C.ink,
-    minHeight: 160,
+    minHeight: 140,
     textAlignVertical: 'top',
   },
+  mediaPreviewCard: {
+    marginTop: 12,
+    marginBottom: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: C.rule,
+    backgroundColor: '#F8FAFC',
+    overflow: 'hidden',
+  },
+  mediaImageWrap: {
+    position: 'relative',
+  },
+  mediaPreviewImage: {
+    width: '100%',
+    height: 220,
+    backgroundColor: '#F1F5F9',
+  },
+  mediaGalleryWrap: {
+    marginTop: 12,
+    marginBottom: 8,
+    gap: 8,
+  },
+  mediaGalleryCount: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: C.muted,
+    fontVariant: ['tabular-nums'],
+  },
+  mediaGalleryStrip: {
+    gap: 10,
+    paddingRight: 4,
+  },
+  mediaGalleryTile: {
+    width: 124,
+    height: 124,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: C.rule,
+    overflow: 'hidden',
+    position: 'relative',
+    backgroundColor: '#F1F5F9',
+  },
+  mediaGalleryImage: {
+    width: '100%',
+    height: '100%',
+  },
+  mediaGalleryIndexBadge: {
+    position: 'absolute',
+    bottom: 6,
+    left: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: 'rgba(15,23,42,0.72)',
+  },
+  mediaGalleryIndexText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    fontVariant: ['tabular-nums'],
+  },
+  mediaGalleryRemoveBtn: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: 'rgba(15,23,42,0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mediaRemoveOverlayBtn: {
+    position: 'absolute',
+    top: 10,
+    right: 10,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(15,23,42,0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mediaVideoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 12,
+  },
+  mediaVideoIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: '#EFF6FF',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: C.blueRing,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mediaVideoMeta: {
+    flex: 1,
+    gap: 2,
+  },
+  mediaVideoName: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: C.ink,
+  },
+  mediaVideoDetail: {
+    fontSize: 12,
+    color: C.muted,
+    fontVariant: ['tabular-nums'],
+  },
+  mediaRemoveInlineBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   modalFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     paddingHorizontal: 16,
     paddingVertical: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: C.rule,
-    alignItems: 'flex-end',
+    gap: 12,
+  },
+  mediaAttachBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    minHeight: 44,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: C.rule,
+    backgroundColor: C.surface,
+  },
+  mediaAttachBtnDisabled: {
+    opacity: 0.5,
+  },
+  mediaAttachBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: C.ink,
   },
   charCount: {
     fontSize: 12,
     color: C.muted,
+    fontVariant: ['tabular-nums'],
   },
   charCountOver: {
     color: C.error,

@@ -1,7 +1,11 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 
 import { getSupabaseAccessToken } from '@/lib/auth';
-import { linkedInApi } from '@/lib/api/linkedin';
+import {
+  linkedInApi,
+  type LinkedInMediaAsset,
+  type LinkedInPublishOptions,
+} from '@/lib/api/linkedin';
 
 async function requireAccessToken(): Promise<string> {
   const token = await getSupabaseAccessToken();
@@ -27,9 +31,20 @@ export function useConnectLinkedIn() {
   });
 }
 
+export type PublishLinkedInInput = LinkedInPublishOptions & {
+  content: string;
+};
+
+export function useUploadLinkedInMedia() {
+  return useMutation({
+    mutationFn: async (asset: LinkedInMediaAsset) =>
+      linkedInApi.uploadMedia(asset, await requireAccessToken()),
+  });
+}
+
 export function usePublishToLinkedIn() {
   return useMutation({
-    mutationFn: async (content: string) =>
-      linkedInApi.publish(content, await requireAccessToken()),
+    mutationFn: async ({ content, ...options }: PublishLinkedInInput) =>
+      linkedInApi.publish(content, await requireAccessToken(), options),
   });
 }

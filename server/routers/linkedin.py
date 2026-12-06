@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -8,6 +8,7 @@ from db.session import get_db
 from schemas.linkedin import (
     LinkedInConnectRequest,
     LinkedInConnectResponse,
+    LinkedInMediaUploadResponse,
     LinkedInPublishRequest,
     LinkedInPublishResponse,
     LinkedInStatusResponse,
@@ -56,11 +57,32 @@ def linked_in_status(
     return LinkedInStatusResponse(connected=linkedin_service.is_connected(db, user_id))
 
 
+@router.post("/linkedin/media", response_model=LinkedInMediaUploadResponse)
+async def upload_linkedin_media(
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> LinkedInMediaUploadResponse:
+    file_bytes = await file.read()
+    content_type = file.content_type or "application/octet-stream"
+    media_urn, media_type = await linkedin_service.upload_media(
+        db, user_id, file_bytes=file_bytes, content_type=content_type
+    )
+    return LinkedInMediaUploadResponse(media_urn=media_urn, media_type=media_type)
+
+
 @router.post("/publish/linkedin", response_model=LinkedInPublishResponse)
 async def publish_to_linkedin(
     request: LinkedInPublishRequest,
     user_id: str = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> LinkedInPublishResponse:
-    post_url = await linkedin_service.publish(db, user_id, request.content)
+    post_url = await linkedin_service.publish(
+        db,
+        user_id,
+        request.content,
+        media_urns=request.media_urns,
+        media_title=request.media_title,
+        media_alt_text=request.media_alt_text,
+    )
     return LinkedInPublishResponse(post_url=post_url)

@@ -222,11 +222,268 @@ def test_publish_request_rejects_blank_or_oversized_content():
         LinkedInPublishRequest(content="x" * 3001)
 
 
+def test_publish_request_validates_media_urn():
+    req = LinkedInPublishRequest(content="Post with image", media_urn="urn:li:image:abc")
+    assert req.media_urn == "urn:li:image:abc"
+    assert req.media_urns == ["urn:li:image:abc"]
+    multi = LinkedInPublishRequest(
+        content="Carousel",
+        media_urns=["urn:li:image:a", "urn:li:image:b"],
+    )
+    assert multi.media_urns == ["urn:li:image:a", "urn:li:image:b"]
+    with pytest.raises(ValueError):
+        LinkedInPublishRequest(content="Bad media", media_urn="https://example.com/a.png")
+    with pytest.raises(ValueError):
+        LinkedInPublishRequest(
+            content="Mixed media",
+            media_urns=["urn:li:video:v1", "urn:li:image:i1"],
+        )
+
+
+@pytest.mark.asyncio
+async def test_upload_image_initializes_uploads_and_polls(db_session, monkeypatch):
+    key = Fernet.generate_key()
+    fernet = Fernet(key)
+    monkeypatch.setattr(
+        "services.linkedin.settings.LINKEDIN_TOKEN_ENCRYPTION_KEY",
+        key.decode("ascii"),
+    )
+    monkeypatch.setattr("services.linkedin.settings.LINKEDIN_API_VERSION", "202611")
+    db_session.add(
+        LinkedInConnection(
+            user_id="user-123",
+            linkedin_member_id="member-456",
+            encrypted_access_token=fernet.encrypt(b"linkedin-token").decode("ascii"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    )
+    db_session.commit()
+
+    mock_client = _MockMediaClient(
+        init_json={
+            "value": {
+                "image": "urn:li:image:img-001",
+                "uploadUrl": "https://www.linkedin.com/dms-uploads/img-001",
+            }
+        },
+        status_responses=[{"status": "AVAILABLE"}],
+    )
+    monkeypatch.setattr("services.linkedin.httpx.AsyncClient", lambda **_: mock_client)
+
+    media_urn, media_type = await LinkedInService().upload_media(
+        db_session, "user-123", b"\x89PNG\r\n\x1a\n...", "image/png"
+    )
+
+    assert media_urn == "urn:li:image:img-001"
+    assert media_type == "image"
+    assert mock_client.post_calls[0]["url"] == "https://api.linkedin.com/rest/images"
+    assert mock_client.post_calls[0]["params"] == {"action": "initializeUpload"}
+    assert mock_client.put_calls[0]["url"] == "https://www.linkedin.com/dms-uploads/img-001"
+    assert mock_client.put_calls[0]["content"] == b"\x89PNG\r\n\x1a\n..."
+    assert mock_client.get_calls[0]["url"] == "https://api.linkedin.com/rest/images/urn%3Ali%3Aimage%3Aimg-001"
+
+
+@pytest.mark.asyncio
+async def test_upload_video_chunks_strips_etag_quotes_finalizes_and_polls(
+    db_session, monkeypatch
+):
+    key = Fernet.generate_key()
+    fernet = Fernet(key)
+    monkeypatch.setattr(
+        "services.linkedin.settings.LINKEDIN_TOKEN_ENCRYPTION_KEY",
+        key.decode("ascii"),
+    )
+    monkeypatch.setattr("services.linkedin.settings.LINKEDIN_API_VERSION", "202611")
+    monkeypatch.setattr("services.linkedin.LINKEDIN_MEDIA_POLL_INTERVAL_SECONDS", 0.0)
+    db_session.add(
+        LinkedInConnection(
+            user_id="user-123",
+            linkedin_member_id="member-456",
+            encrypted_access_token=fernet.encrypt(b"linkedin-token").decode("ascii"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    )
+    db_session.commit()
+
+    mock_client = _MockMediaClient(
+        init_json={
+            "value": {
+                "video": "urn:li:video:vid-001",
+                "uploadToken": "tok-123",
+                "uploadInstructions": [
+                    {"uploadUrl": "https://dms.example/part1", "firstByte": 0, "lastByte": 3},
+                    {"uploadUrl": "https://dms.example/part2", "firstByte": 4, "lastByte": 7},
+                ],
+            }
+        },
+        put_etags=['"etag-1"', '"etag-2"'],
+        status_responses=[{"status": "PROCESSING"}, {"status": "AVAILABLE"}],
+    )
+    monkeypatch.setattr("services.linkedin.httpx.AsyncClient", lambda **_: mock_client)
+
+    media_urn, media_type = await LinkedInService().upload_media(
+        db_session, "user-123", b"AAAABBBB", "video/mp4"
+    )
+
+    assert media_urn == "urn:li:video:vid-001"
+    assert media_type == "video"
+    assert [c["content"] for c in mock_client.put_calls] == [b"AAAA", b"BBBB"]
+    finalize_call = mock_client.post_calls[1]
+    assert finalize_call["params"] == {"action": "finalizeUpload"}
+    assert finalize_call["json"]["finalizeUploadRequest"]["uploadedPartIds"] == [
+        "etag-1",
+        "etag-2",
+    ]
+    assert len(mock_client.get_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_publish_with_media_urn_attaches_content_media(db_session, monkeypatch):
+    key = Fernet.generate_key()
+    fernet = Fernet(key)
+    monkeypatch.setattr(
+        "services.linkedin.settings.LINKEDIN_TOKEN_ENCRYPTION_KEY",
+        key.decode("ascii"),
+    )
+    monkeypatch.setattr("services.linkedin.settings.LINKEDIN_API_VERSION", "202611")
+    db_session.add(
+        LinkedInConnection(
+            user_id="user-123",
+            linkedin_member_id="member-456",
+            encrypted_access_token=fernet.encrypt(b"linkedin-token").decode("ascii"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    )
+    db_session.commit()
+
+    mock_response = httpx.Response(
+        201,
+        headers={"x-restli-id": "urn:li:share:post-media-1"},
+        request=httpx.Request("POST", "https://api.linkedin.com/rest/posts"),
+    )
+    mock_client = _MockAsyncClient(mock_response)
+    monkeypatch.setattr("services.linkedin.httpx.AsyncClient", lambda **_: mock_client)
+
+    url = await LinkedInService().publish(
+        db_session,
+        "user-123",
+        "Post with video",
+        media_urn="urn:li:video:vid-001",
+        media_title="Demo video",
+    )
+
+    assert url == "https://www.linkedin.com/feed/update/urn:li:share:post-media-1/"
+    assert mock_client.post_call is not None
+    assert mock_client.post_call["json"]["content"] == {
+        "media": {"id": "urn:li:video:vid-001", "title": "Demo video"}
+    }
+
+
+@pytest.mark.asyncio
+async def test_publish_with_multiple_images_uses_multi_image_payload(db_session, monkeypatch):
+    key = Fernet.generate_key()
+    fernet = Fernet(key)
+    monkeypatch.setattr(
+        "services.linkedin.settings.LINKEDIN_TOKEN_ENCRYPTION_KEY",
+        key.decode("ascii"),
+    )
+    monkeypatch.setattr("services.linkedin.settings.LINKEDIN_API_VERSION", "202611")
+    db_session.add(
+        LinkedInConnection(
+            user_id="user-123",
+            linkedin_member_id="member-456",
+            encrypted_access_token=fernet.encrypt(b"linkedin-token").decode("ascii"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    )
+    db_session.commit()
+
+    mock_response = httpx.Response(
+        201,
+        headers={"x-restli-id": "urn:li:share:post-multi-1"},
+        request=httpx.Request("POST", "https://api.linkedin.com/rest/posts"),
+    )
+    mock_client = _MockAsyncClient(mock_response)
+    monkeypatch.setattr("services.linkedin.httpx.AsyncClient", lambda **_: mock_client)
+
+    url = await LinkedInService().publish(
+        db_session,
+        "user-123",
+        "Multi-image post",
+        media_urns=["urn:li:image:img-1", "urn:li:image:img-2"],
+    )
+
+    assert url == "https://www.linkedin.com/feed/update/urn:li:share:post-multi-1/"
+    assert mock_client.post_call is not None
+    assert mock_client.post_call["json"]["content"] == {
+        "multiImage": {
+            "images": [
+                {"id": "urn:li:image:img-1"},
+                {"id": "urn:li:image:img-2"},
+            ]
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_upload_media_rejects_unsupported_mime(db_session):
+    with pytest.raises(HTTPException) as exc_info:
+        await LinkedInService().upload_media(
+            db_session, "user-123", b"data", "application/pdf"
+        )
+    assert exc_info.value.status_code == 400
+
+
 def test_linkedin_endpoints_require_supabase_bearer_token():
     response = TestClient(app).get("/api/v1/linkedin/status")
 
     assert response.status_code == 401
     assert response.json()["detail"] == "Bearer token required"
+
+    media_response = TestClient(app).post(
+        "/api/v1/linkedin/media",
+        files={"file": ("test.png", b"123", "image/png")},
+    )
+    assert media_response.status_code == 401
+
+
+class _MockMediaClient:
+    def __init__(
+        self,
+        init_json: dict,
+        put_etags: list[str] | None = None,
+        status_responses: list[dict] | None = None,
+    ):
+        self.init_json = init_json
+        self.put_etags = list(put_etags or [])
+        self.status_responses = list(status_responses or [])
+        self.post_calls: list[dict] = []
+        self.put_calls: list[dict] = []
+        self.get_calls: list[dict] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def post(self, url: str, **kwargs) -> httpx.Response:
+        self.post_calls.append({"url": url, **kwargs})
+        action = (kwargs.get("params") or {}).get("action")
+        body = self.init_json if action == "initializeUpload" else {}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    async def put(self, url: str, **kwargs) -> httpx.Response:
+        idx = len(self.put_calls)
+        self.put_calls.append({"url": url, **kwargs})
+        headers = {"ETag": self.put_etags[idx]} if idx < len(self.put_etags) else {}
+        return httpx.Response(201, headers=headers, request=httpx.Request("PUT", url))
+
+    async def get(self, url: str, **kwargs) -> httpx.Response:
+        idx = len(self.get_calls)
+        self.get_calls.append({"url": url, **kwargs})
+        body = self.status_responses[idx] if idx < len(self.status_responses) else {"status": "AVAILABLE"}
+        return httpx.Response(200, json=body, request=httpx.Request("GET", url))
 
 
 class _MockAsyncClient:
