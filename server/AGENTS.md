@@ -16,7 +16,7 @@ Run from `server/`:
 
 ## Auth & Security
 
-- **Bearer JWT required**: Protect all user-scoped routes (`/api/v1/recordings/*`, `/api/v1/drafts/*`, `/api/v1/auth/me/*`) with a `Depends(get_current_user)` dependency backed by `core/security.py` (`decode_supabase_token` / `get_uid_from_token`) and `services/supabase.py` (`verify_supabase_user` fallback).
+- **Bearer JWT required**: Protect all user-scoped routes (`/api/v1/recordings/*`, `/api/v1/notes/*`, `/api/v1/auth/me/*`) with a `Depends(get_current_user)` dependency backed by `core/security.py` (`decode_supabase_token` / `get_uid_from_token`) and `services/supabase.py` (`verify_supabase_user` fallback).
 - **Ownership scoping**: Always derive `user_id` from the verified token and filter every query, update, delete, and storage path by `user_id`. Never trust client-supplied `user_id` values (align existing `routers/auth.py` stubs when hardening auth).
 - **Secrets**: Read config only through `settings` (`core/config.py`). Never log or return `SUPABASE_SECRET_KEY`, `SUPABASE_JWT_SECRET`, `DEEPGRAM_API_KEY`, or `OPENAI_API_KEY`.
 
@@ -28,8 +28,8 @@ Run from `server/`:
   - `services/transcription.py` (`TranscriptionService`): Deepgram Nova REST (`POST https://api.deepgram.com/v1/listen`, e.g., `model=nova-3`); omit `encoding` for containerized audio formats.
   - `services/construction.py` (`ConstructionService`): OpenAI refinement using `settings.OPENAI_MODEL` (currently `gpt-4o` default) and templates loaded from `prompts/`.
 - **Prompts in `prompts/`**: Keep system/user prompts in `prompts/construction_system.md` and `prompts/construction_user.md`—never hardcode prompt text inside Python modules.
-- **Draft immutability**: Never overwrite `Draft.original_transcript` during updates or AI refinement; AI output writes to `Draft.content` only when explicitly requested.
-- **Note on current state**: `routers/recordings.py`, `routers/drafts.py`, and `services/{storage,transcription,construction}.py` are currently TODO stubs—implement them behind these contracts.
+- **Note immutability**: Never overwrite `Note.original_transcript` during updates or AI refinement; AI output writes to `Note.content` only when explicitly requested.
+- **Note on current state**: `routers/recordings.py`, `routers/notes.py`, and `services/{storage,transcription,construction}.py` are currently TODO stubs—implement them behind these contracts.
 
 ## Database & Migrations
 

@@ -36,7 +36,7 @@ def drop_all_tables() -> None:
                 drop table if exists
                     public.linkedin_oauth_states,
                     public.linkedin_connections,
-                    public.drafts,
+                    public.notes,
                     public.profiles,
                     public.users,
                     public.alembic_version

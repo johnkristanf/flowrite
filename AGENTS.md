@@ -22,7 +22,7 @@ Read the sub-project guide before editing inside `mobile/` ([mobile/AGENTS.md](m
 
 1. **Capture**: Mobile records audio locally and uploads it with a Bearer JWT to `POST /api/v1/recordings`.
 2. **Store & Transcribe**: Server uploads audio via `StorageService` (Supabase Storage) and transcribes via `TranscriptionService` (Deepgram Nova REST `/v1/listen`). Live WebSocket streaming is deferred/optional.
-3. **Draft & Refine**: User creates/edits a draft (`/api/v1/drafts`) with their chosen structure; AI construction (`ConstructionService`) runs only when explicitly requested.
+3. **Draft & Refine**: User creates/edits a note (`/api/v1/notes`) with their chosen structure; AI construction (`ConstructionService`) runs only when explicitly requested.
 4. **Save & Share**: Drafts persist with `draft | published | archived` status and share out via native platform share targets.
 
 ## Cross-Stack Contract & Verification

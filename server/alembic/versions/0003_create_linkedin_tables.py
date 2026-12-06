@@ -1,7 +1,7 @@
 """create linkedin tables
 
 Revision ID: 0003_linkedin
-Revises: 0002_drafts
+Revises: 0002_notes
 Create Date: 2026-12-04 00:00:02.000000
 
 """
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 
 revision: str = "0003_linkedin"
-down_revision: Union[str, Sequence[str], None] = "0002_drafts"
+down_revision: Union[str, Sequence[str], None] = "0002_notes"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

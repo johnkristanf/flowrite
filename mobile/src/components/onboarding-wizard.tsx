@@ -36,7 +36,7 @@ const SLIDES: readonly Slide[] = [
   {
     id: 'capture',
     title: 'Hold the mic to speak',
-    body: 'Press and hold anywhere on your draft, say what is on your mind, and release to transcribe.',
+    body: 'Press and hold anywhere on your note, say what is on your mind, and release to transcribe.',
   },
   {
     id: 'edit',

@@ -1,5 +1,5 @@
 from schemas.auth import GoogleAuthRequest, UserResponse
-from schemas.draft import DraftCreate, DraftResponse, DraftStatus, DraftUpdate
+from schemas.note import NoteCreate, NoteResponse, NoteStatus, NoteUpdate
 from schemas.linkedin import (
     LinkedInConnectResponse,
     LinkedInPublishRequest,
@@ -8,10 +8,10 @@ from schemas.linkedin import (
 )
 
 __all__ = [
-    "DraftCreate",
-    "DraftResponse",
-    "DraftStatus",
-    "DraftUpdate",
+    "NoteCreate",
+    "NoteResponse",
+    "NoteStatus",
+    "NoteUpdate",
     "GoogleAuthRequest",
     "LinkedInConnectResponse",
     "LinkedInPublishRequest",

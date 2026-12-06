@@ -61,15 +61,15 @@ server/
 ├── models/               # SQLAlchemy ORM models
 │   ├── user.py
 │   ├── recording.py
-│   └── draft.py
+│   └── note.py
 ├── schemas/              # Pydantic request/response schemas
 │   ├── auth.py
 │   ├── recording.py
-│   └── draft.py
+│   └── note.py
 ├── routers/              # FastAPI route handlers
 │   ├── auth.py
 │   ├── recordings.py
-│   └── drafts.py
+│   └── notes.py
 ├── services/             # Business logic & external integrations
 │   ├── supabase.py       # Supabase Auth verification
 │   ├── transcription.py  # Deepgram STT
@@ -89,10 +89,10 @@ server/
 | `GET` | `/api/v1/auth/me/{user_id}` | Get user profile |
 | `GET` | `/api/v1/recordings` | List recordings |
 | `POST` | `/api/v1/recordings` | Upload & transcribe recording |
-| `GET` | `/api/v1/drafts` | List drafts |
-| `POST` | `/api/v1/drafts` | Create draft from transcript |
-| `PATCH` | `/api/v1/drafts/{id}` | Update draft |
-| `DELETE` | `/api/v1/drafts/{id}` | Delete draft |
+| `GET` | `/api/v1/notes` | List notes |
+| `POST` | `/api/v1/notes` | Create note from transcript |
+| `PATCH` | `/api/v1/notes/{id}` | Update note |
+| `DELETE` | `/api/v1/notes/{id}` | Delete note |
 | `POST` | `/api/v1/linkedin/connect` | Start per-user LinkedIn OAuth |
 | `GET` | `/api/v1/linkedin/callback` | Complete LinkedIn OAuth |
 | `GET` | `/api/v1/linkedin/status` | Check LinkedIn connection |

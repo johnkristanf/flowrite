@@ -15,12 +15,14 @@ import {
 import * as Clipboard from 'expo-clipboard';
 import * as Linking from 'expo-linking';
 import * as SecureStore from 'expo-secure-store';
+import { useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import { useEffect, useRef, useState, useCallback, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
+  BackHandler,
   Image,
   KeyboardAvoidingView,
   Modal,
@@ -36,11 +38,21 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useAuth } from '@/hooks/use-auth';
+import { NoteAssistant } from '@/components/note-assistant';
+import { NotesBrowser, type NotesTab } from '@/components/notes-browser';
 import { OnboardingWizard } from '@/components/onboarding-wizard';
 import { SignInScreen } from '@/components/sign-in-screen';
 import { useRecordingStore } from '@/store/recording-store';
+import { getAccountSummary } from '@/lib/account';
 import { getSupabaseAccessToken } from '@/lib/auth';
-import { useCreateDraft, useUpdateDraft } from '@/hooks/api/drafts';
+import type { ChatSuggestion, NoteResponse, NoteStatus } from '@/lib/api/notes';
+import {
+  useChatOnNote,
+  useCreateNote,
+  useDeleteNote,
+  useNotes,
+  useUpdateNote,
+} from '@/hooks/api/notes';
 import { useConnectLinkedIn, useLinkedInStatus, usePublishToLinkedIn } from '@/hooks/api/linkedin';
 import { useTranscribeAudio } from '@/hooks/api/transcription';
 
@@ -63,6 +75,7 @@ type Selection = { start: number; end: number };
 
 const BAR_PHASES = [0, 140, 280, 100];
 const BAR_WEIGHTS = [0.6, 1.0, 0.8, 0.55];
+const DOT_PHASES = [0, 160, 320];
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 function insertAtCursor(
@@ -146,6 +159,41 @@ function AudioWave({ level }: { level: number }) {
           key={i}
           style={[styles.waveBar, { transform: [{ scaleY: scale }] }]}
         />
+      ))}
+    </View>
+  );
+}
+
+// ─── Inline Transcribing Dots ─────────────────────────────────────────────────
+function TranscribingDots() {
+  const [anims] = useState(() => DOT_PHASES.map(() => new Animated.Value(0.3)));
+
+  useEffect(() => {
+    const loops = anims.map((val, idx) =>
+      Animated.loop(
+        Animated.sequence([
+          Animated.delay(DOT_PHASES[idx]),
+          Animated.timing(val, {
+            toValue: 1,
+            duration: 280,
+            useNativeDriver: true,
+          }),
+          Animated.timing(val, {
+            toValue: 0.3,
+            duration: 280,
+            useNativeDriver: true,
+          }),
+        ]),
+      ),
+    );
+    loops.forEach((l) => l.start());
+    return () => loops.forEach((l) => l.stop());
+  }, [anims]);
+
+  return (
+    <View style={styles.dotsBox} accessibilityLabel="Transcribing">
+      {anims.map((opacity, i) => (
+        <Animated.View key={i} style={[styles.dot, { opacity }]} />
       ))}
     </View>
   );
@@ -328,6 +376,7 @@ export default function HomeScreen() {
 }
 
 function VoiceStudio() {
+  const router = useRouter();
   const { user, signInWithGoogle, signOut } = useAuth();
   const insets = useSafeAreaInsets();
   const recorder = useAudioRecorder({
@@ -338,30 +387,48 @@ function VoiceStudio() {
 
   const { status, error, setStatus, setError, reset } = useRecordingStore();
   const transcribeMutation = useTranscribeAudio();
-  const { mutateAsync: createDraft } = useCreateDraft();
-  const { mutateAsync: updateDraft } = useUpdateDraft();
+  const notesQuery = useNotes(user?.id);
+  const { mutateAsync: createNote } = useCreateNote();
+  const { mutateAsync: updateNote } = useUpdateNote();
+  const deleteNoteMutation = useDeleteNote();
+  const chatMutation = useChatOnNote();
   const linkedInStatusQuery = useLinkedInStatus(user?.id);
   const connectLinkedInMutation = useConnectLinkedIn();
 
+  const [title, setTitle] = useState('');
   const [text, setText] = useState('');
   const [cursorSnapshot, setCursorSnapshot] = useState<Selection>({ start: 0, end: 0 });
   const [linkedInModalVisible, setLinkedInModalVisible] = useState(false);
-  const [draftId, setDraftId] = useState<string | null>(null);
+  const [accountMenuVisible, setAccountMenuVisible] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantError, setAssistantError] = useState<string | null>(null);
+  const [applyingMessageId, setApplyingMessageId] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<'list' | 'editor'>('list');
+  const [notesTab, setNotesTab] = useState<NotesTab>('draft');
+  const [noteId, setNoteId] = useState<string | null>(null);
+  const [noteStatus, setNoteStatus] = useState<NoteStatus>('draft');
+  const [lastSavedTitle, setLastSavedTitle] = useState('');
   const [lastSavedText, setLastSavedText] = useState('');
-  const [isSavingDraft, setIsSavingDraft] = useState(false);
+  const [isSavingNote, setIsSavingNote] = useState(false);
   const shareLoading = linkedInStatusQuery.isFetching || connectLinkedInMutation.isPending;
 
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const titleRef = useRef('');
   const textRef = useRef('');
   const selectionRef = useRef<Selection>({ start: 0, end: 0 });
   const holdingRef = useRef(false); // guards async start against quick release
   const startedRef = useRef(false); // true once recorder.record() has started
-  const draftIdRef = useRef<string | null>(null);
+  const noteIdRef = useRef<string | null>(null);
+  const lastSavedTitleRef = useRef('');
   const lastSavedTextRef = useRef('');
   const originalTranscriptRef = useRef('');
-  const draftSessionRef = useRef(0);
+  const noteSessionRef = useRef(0);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveInFlightRef = useRef<Promise<void> | null>(null);
+
+  useEffect(() => {
+    titleRef.current = title;
+  }, [title]);
 
   useEffect(() => {
     textRef.current = text;
@@ -374,83 +441,93 @@ function VoiceStudio() {
     }
   }, []);
 
-  const persistDraft = useCallback(
-    async (showErrorAlert: boolean) => {
-      cancelPendingAutoSave();
-      if (saveInFlightRef.current) {
-        await saveInFlightRef.current;
-        if (!textRef.current.trim() || textRef.current === lastSavedTextRef.current) {
-          return;
-        }
+  const persistNote = useCallback(async () => {
+    cancelPendingAutoSave();
+    if (saveInFlightRef.current) {
+      await saveInFlightRef.current;
+      if (
+        (!titleRef.current.trim() && !textRef.current.trim()) ||
+        (titleRef.current === lastSavedTitleRef.current &&
+          textRef.current === lastSavedTextRef.current)
+      ) {
+        return;
       }
+    }
 
-      const run = (async () => {
-        setIsSavingDraft(true);
-        try {
-          while (true) {
-            const snapshot = textRef.current;
-            if (!snapshot.trim() || snapshot === lastSavedTextRef.current) {
-              break;
-            }
-            const sessionAtStart = draftSessionRef.current;
-            const currentId = draftIdRef.current;
-            const saved = currentId
-              ? await updateDraft({
-                  draftId: currentId,
-                  payload: { content: snapshot, status: 'draft' },
-                })
-              : await createDraft({
-                  content: snapshot,
-                  original_transcript: originalTranscriptRef.current || snapshot,
-                });
-
-            if (draftSessionRef.current !== sessionAtStart) {
-              break;
-            }
-            draftIdRef.current = saved.id;
-            setDraftId(saved.id);
-            lastSavedTextRef.current = snapshot;
-            setLastSavedText(snapshot);
-            if (textRef.current === lastSavedTextRef.current) {
-              break;
-            }
-          }
-        } finally {
-          setIsSavingDraft(false);
-          saveInFlightRef.current = null;
-        }
-      })();
-
-      saveInFlightRef.current = run;
+    const run = (async () => {
+      setIsSavingNote(true);
       try {
-        await run;
-      } catch (err) {
-        if (showErrorAlert) {
-          Alert.alert(
-            'Save draft failed',
-            err instanceof Error ? err.message : 'Unknown error',
-          );
-        }
-      }
-    },
-    [cancelPendingAutoSave, createDraft, updateDraft],
-  );
+        while (true) {
+          const snapshotTitle = titleRef.current;
+          const snapshot = textRef.current;
+          if (
+            (!snapshotTitle.trim() && !snapshot.trim()) ||
+            (snapshotTitle === lastSavedTitleRef.current &&
+              snapshot === lastSavedTextRef.current)
+          ) {
+            break;
+          }
+          const normalizedTitle = snapshotTitle.trim() ? snapshotTitle : null;
+          const sessionAtStart = noteSessionRef.current;
+          const currentId = noteIdRef.current;
+          const saved = currentId
+            ? await updateNote({
+                noteId: currentId,
+                payload: { title: normalizedTitle, content: snapshot },
+              })
+            : await createNote({
+                title: normalizedTitle,
+                content: snapshot || null,
+                original_transcript: originalTranscriptRef.current || snapshot || null,
+              });
 
-  // Auto-save draft 1 second after any content change.
+          if (noteSessionRef.current !== sessionAtStart) {
+            break;
+          }
+          noteIdRef.current = saved.id;
+          setNoteId(saved.id);
+          setNoteStatus(saved.status);
+          lastSavedTitleRef.current = snapshotTitle;
+          lastSavedTextRef.current = snapshot;
+          setLastSavedTitle(snapshotTitle);
+          setLastSavedText(snapshot);
+          if (
+            titleRef.current === lastSavedTitleRef.current &&
+            textRef.current === lastSavedTextRef.current
+          ) {
+            break;
+          }
+        }
+      } finally {
+        setIsSavingNote(false);
+        saveInFlightRef.current = null;
+      }
+    })();
+
+    saveInFlightRef.current = run;
+    try {
+      await run;
+    } catch {
+      // Auto-save fails silently; local edits stay intact for next retry.
+    }
+  }, [cancelPendingAutoSave, createNote, updateNote]);
+
+  // Auto-save note 1 second after any title or content change.
   useEffect(() => {
     cancelPendingAutoSave();
     if (status === 'recording' || status === 'transcribing') return;
-    if (!text.trim() || text === lastSavedText) return;
+    if (!title.trim() && !text.trim()) return;
+    if (title === lastSavedTitle && text === lastSavedText) return;
 
     autoSaveTimerRef.current = setTimeout(() => {
       autoSaveTimerRef.current = null;
-      void persistDraft(false);
+      void persistNote();
     }, 1000);
 
     return () => {
       cancelPendingAutoSave();
     };
-  }, [cancelPendingAutoSave, lastSavedText, persistDraft, status, text]);
+  }, [cancelPendingAutoSave, lastSavedText, lastSavedTitle, persistNote, status, text, title]);
 
   // Normalize dBFS metering (-60..0) -> 0.2..1.0
   const audioLevel =
@@ -503,6 +580,7 @@ function VoiceStudio() {
   // ── Hold Start ──
   const handlePressIn = useCallback(async () => {
     if (status === 'transcribing' || holdingRef.current) return;
+    setAssistantOpen(false);
     holdingRef.current = true;
     startedRef.current = false;
     setError(null);
@@ -543,22 +621,159 @@ function VoiceStudio() {
     }
   }, [stopAndTranscribe]);
 
-  // ── Clear / Copy ──
+  // ── Clear / Switch / Copy ──
   const clearAll = useCallback(() => {
     if (status === 'recording' || status === 'transcribing') return;
     cancelPendingAutoSave();
-    draftSessionRef.current += 1;
-    draftIdRef.current = null;
+    noteSessionRef.current += 1;
+    noteIdRef.current = null;
+    titleRef.current = '';
+    lastSavedTitleRef.current = '';
     lastSavedTextRef.current = '';
     originalTranscriptRef.current = '';
-    setDraftId(null);
+    setNoteId(null);
+    setNoteStatus('draft');
+    setTitle('');
+    setLastSavedTitle('');
     setLastSavedText('');
+    setAssistantOpen(false);
+    setAssistantError(null);
     reset();
     textRef.current = '';
     setText('');
     selectionRef.current = { start: 0, end: 0 };
     setCursorSnapshot({ start: 0, end: 0 });
   }, [cancelPendingAutoSave, reset, status]);
+
+  const confirmClear = useCallback(() => {
+    if (status === 'recording' || status === 'transcribing') return;
+    if (!titleRef.current && !textRef.current) return;
+
+    const message = noteIdRef.current
+      ? 'This clears the editor so you can start a blank note. Unsaved changes will be discarded.'
+      : 'This will clear the current title and text.';
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(`Clear note?\n\n${message}`)) {
+        clearAll();
+      }
+      return;
+    }
+
+    Alert.alert(
+      'Clear note?',
+      message,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Clear', style: 'destructive', onPress: clearAll },
+      ],
+      { cancelable: true },
+    );
+  }, [clearAll, status]);
+
+  const flushBeforeSwitch = useCallback(async () => {
+    const hasUnsaved =
+      titleRef.current !== lastSavedTitleRef.current ||
+      textRef.current !== lastSavedTextRef.current;
+    const hasAnyContent = Boolean(titleRef.current.trim() || textRef.current.trim());
+    if (hasUnsaved && hasAnyContent) {
+      await persistNote();
+    }
+  }, [persistNote]);
+
+  const handleSelectNote = useCallback(
+    async (note: NoteResponse) => {
+      if (status === 'recording' || status === 'transcribing') return;
+      if (note.id === noteIdRef.current) {
+        setActiveView('editor');
+        return;
+      }
+      await flushBeforeSwitch();
+      cancelPendingAutoSave();
+      noteSessionRef.current += 1;
+      const nextTitle = note.title ?? '';
+      const nextContent = note.content ?? '';
+      noteIdRef.current = note.id;
+      titleRef.current = nextTitle;
+      textRef.current = nextContent;
+      lastSavedTitleRef.current = nextTitle;
+      lastSavedTextRef.current = nextContent;
+      originalTranscriptRef.current = note.original_transcript ?? nextContent;
+      setNoteId(note.id);
+      setNoteStatus(note.status);
+      setTitle(nextTitle);
+      setText(nextContent);
+      setLastSavedTitle(nextTitle);
+      setLastSavedText(nextContent);
+      selectionRef.current = { start: nextContent.length, end: nextContent.length };
+      setCursorSnapshot({ start: nextContent.length, end: nextContent.length });
+      reset();
+      setNotesTab(note.status === 'published' ? 'published' : 'draft');
+      setAssistantOpen(false);
+      setAssistantError(null);
+      setActiveView('editor');
+    },
+    [cancelPendingAutoSave, flushBeforeSwitch, reset, status],
+  );
+
+  const handleNewNote = useCallback(async () => {
+    if (status === 'recording' || status === 'transcribing') return;
+    await flushBeforeSwitch();
+    clearAll();
+    setNotesTab('draft');
+    setActiveView('editor');
+  }, [clearAll, flushBeforeSwitch, status]);
+
+  const handleDeleteNote = useCallback(
+    (note: NoteResponse) => {
+      if (deleteNoteMutation.isPending) return;
+      const label = note.title?.trim() || 'Untitled note';
+
+      const performDelete = () => {
+        void deleteNoteMutation
+          .mutateAsync(note.id)
+          .then(() => {
+            if (note.id === noteIdRef.current) {
+              clearAll();
+            }
+          })
+          .catch((err: unknown) => {
+            Alert.alert('Delete failed', err instanceof Error ? err.message : 'Unknown error');
+          });
+      };
+
+      if (Platform.OS === 'web') {
+        if (globalThis.confirm(`Delete "${label}"?`)) {
+          performDelete();
+        }
+        return;
+      }
+
+      Alert.alert('Delete note', `Delete "${label}"? This cannot be undone.`, [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete', style: 'destructive', onPress: performDelete },
+      ]);
+    },
+    [clearAll, deleteNoteMutation],
+  );
+
+  const handleBackToList = useCallback(async () => {
+    if (status === 'recording' || status === 'transcribing') return;
+    setAssistantOpen(false);
+    setAssistantError(null);
+    cancelPendingAutoSave();
+    await flushBeforeSwitch();
+    setActiveView('list');
+  }, [cancelPendingAutoSave, flushBeforeSwitch, status]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android' || activeView !== 'editor') return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      void handleBackToList();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [activeView, handleBackToList]);
 
   const copyText = useCallback(async () => {
     if (!text) return;
@@ -567,29 +782,17 @@ function VoiceStudio() {
   }, [text]);
 
   // ── Account ──
-  const handleAccountPress = useCallback(() => {
-    const meta = (user?.user_metadata ?? {}) as Record<string, unknown>;
-    const fullName = typeof meta.full_name === 'string' ? meta.full_name : null;
-    const label = user?.email ?? fullName ?? 'Signed in';
+  const handleOpenProfile = useCallback(() => {
+    setAccountMenuVisible(false);
+    router.push('/profile');
+  }, [router]);
 
-    const performSignOut = () => {
-      void signOut().catch((err: unknown) => {
-        Alert.alert('Sign out failed', err instanceof Error ? err.message : 'Unknown error');
-      });
-    };
-
-    if (Platform.OS === 'web') {
-      if (globalThis.confirm(`Sign out of ${label}?`)) {
-        performSignOut();
-      }
-      return;
-    }
-
-    Alert.alert(label, 'Signed in with Google', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Sign out', style: 'destructive', onPress: performSignOut },
-    ]);
-  }, [signOut, user]);
+  const handleSignOut = useCallback(() => {
+    setAccountMenuVisible(false);
+    void signOut().catch((err: unknown) => {
+      Alert.alert('Sign out failed', err instanceof Error ? err.message : 'Unknown error');
+    });
+  }, [signOut]);
 
   // ── Share → LinkedIn ──
   const handleShare = useCallback(async () => {
@@ -630,46 +833,197 @@ function VoiceStudio() {
     }
   }, [connectLinkedInMutation, linkedInStatusQuery, signInWithGoogle, status]);
 
-  const meta = (user?.user_metadata ?? {}) as Record<string, unknown>;
-  const avatarUrl =
-    typeof meta.avatar_url === 'string'
-      ? meta.avatar_url
-      : typeof meta.picture === 'string'
-        ? meta.picture
-        : null;
-  const accountInitial = (
-    (typeof meta.full_name === 'string' ? meta.full_name : null) ??
-    user?.email ??
-    'F'
-  )
-    .trim()
-    .charAt(0)
-    .toUpperCase();
+  const {
+    name: accountName,
+    initial: accountInitial,
+    avatarUrl,
+  } = getAccountSummary(user);
 
-  const isRecording = status === 'recording';
-  const isBusy      = isRecording || status === 'transcribing';
+  const isRecording    = status === 'recording';
+  const isTranscribing = status === 'transcribing';
+  const isBusy         = isRecording || isTranscribing;
+  const hasNoteContent = Boolean(title.trim() || text.trim());
   const canCopy     = Boolean(text) && !isBusy;
-  const canClear    = Boolean(text) && !isBusy;
+  const canClear    = Boolean(title || text) && !isBusy;
   const canShare    = Boolean(text) && !isBusy;
-  const isDraftSaved = draftId !== null && text === lastSavedText && Boolean(text.trim());
-  const canSaveDraft = Boolean(text.trim()) && !isBusy && !isSavingDraft && !isDraftSaved;
+  const isNoteSaved =
+    noteId !== null && title === lastSavedTitle && text === lastSavedText && hasNoteContent;
 
-  const handleDraftPublished = useCallback(
+  const handleNotePublished = useCallback(
     (publishedContent: string) => {
-      const currentId = draftIdRef.current;
+      const currentId = noteIdRef.current;
       if (!currentId) return;
-      void updateDraft({
-        draftId: currentId,
+      void updateNote({
+        noteId: currentId,
         payload: { content: publishedContent, status: 'published' },
-      }).catch(() => {});
+      })
+        .then(() => {
+          setNoteStatus('published');
+          setNotesTab('published');
+        })
+        .catch(() => {});
     },
-    [updateDraft],
+    [updateNote],
   );
 
+  const notesList = notesQuery.data ?? [];
+  const notesError = notesQuery.error instanceof Error ? notesQuery.error.message : null;
+  const activeNote = noteId ? notesList.find((n) => n.id === noteId) : undefined;
+  const activeChatMessages = activeNote?.chat_history ?? [];
+
+  const ensureNoteForChat = useCallback(async (): Promise<string> => {
+    if (noteIdRef.current) return noteIdRef.current;
+    cancelPendingAutoSave();
+    if (saveInFlightRef.current) {
+      await saveInFlightRef.current;
+      if (noteIdRef.current) return noteIdRef.current;
+    }
+    const normalizedTitle = titleRef.current.trim() ? titleRef.current : null;
+    const saved = await createNote({
+      title: normalizedTitle,
+      content: textRef.current || null,
+      original_transcript: originalTranscriptRef.current || textRef.current || null,
+    });
+    noteIdRef.current = saved.id;
+    setNoteId(saved.id);
+    setNoteStatus(saved.status);
+    lastSavedTitleRef.current = titleRef.current;
+    lastSavedTextRef.current = textRef.current;
+    setLastSavedTitle(titleRef.current);
+    setLastSavedText(textRef.current);
+    return saved.id;
+  }, [cancelPendingAutoSave, createNote]);
+
+  const handleSendAssistantMessage = useCallback(
+    async (message: string): Promise<boolean> => {
+      if (status === 'recording' || status === 'transcribing') return false;
+      setAssistantError(null);
+      try {
+        const targetNoteId = await ensureNoteForChat();
+        await chatMutation.mutateAsync({
+          noteId: targetNoteId,
+          payload: {
+            message,
+            current_title: titleRef.current.trim() ? titleRef.current : null,
+            current_content: textRef.current || null,
+          },
+        });
+        return true;
+      } catch (err) {
+        setAssistantError(err instanceof Error ? err.message : 'Assistant request failed');
+        return false;
+      }
+    },
+    [chatMutation, ensureNoteForChat, status],
+  );
+
+  const syncEditorNote = useCallback((nextTitle: string, nextContent: string) => {
+    titleRef.current = nextTitle;
+    textRef.current = nextContent;
+    lastSavedTitleRef.current = nextTitle;
+    lastSavedTextRef.current = nextContent;
+    setTitle(nextTitle);
+    setText(nextContent);
+    setLastSavedTitle(nextTitle);
+    setLastSavedText(nextContent);
+    selectionRef.current = { start: nextContent.length, end: nextContent.length };
+    setCursorSnapshot({ start: nextContent.length, end: nextContent.length });
+  }, []);
+
+  const handleApplySuggestion = useCallback(
+    async (messageId: string, suggestion: ChatSuggestion) => {
+      const currentId = noteIdRef.current;
+      if (!currentId || status === 'recording' || status === 'transcribing') return;
+      cancelPendingAutoSave();
+      setAssistantError(null);
+      setApplyingMessageId(messageId);
+      const prevSnapshot = {
+        title: titleRef.current.trim() ? titleRef.current : null,
+        content: textRef.current,
+      };
+      const nextTitle =
+        suggestion.title !== null && suggestion.title.trim()
+          ? suggestion.title
+          : titleRef.current;
+      const nextContent = suggestion.content;
+
+      try {
+        await updateNote({
+          noteId: currentId,
+          payload: {
+            title: nextTitle.trim() ? nextTitle : null,
+            content: nextContent,
+            applied_message_id: messageId,
+            previous_note: prevSnapshot,
+          },
+        });
+        syncEditorNote(nextTitle, nextContent);
+      } catch (err) {
+        setAssistantError(err instanceof Error ? err.message : 'Could not apply suggestion');
+      } finally {
+        setApplyingMessageId(null);
+      }
+    },
+    [cancelPendingAutoSave, status, syncEditorNote, updateNote],
+  );
+
+  const handleRevertSuggestion = useCallback(
+    async (messageId: string) => {
+      const currentId = noteIdRef.current;
+      if (!currentId || status === 'recording' || status === 'transcribing') return;
+      cancelPendingAutoSave();
+      setAssistantError(null);
+      setApplyingMessageId(messageId);
+      try {
+        const updated = await updateNote({
+          noteId: currentId,
+          payload: { reverted_message_id: messageId },
+        });
+        syncEditorNote(updated.title ?? '', updated.content ?? '');
+      } catch (err) {
+        setAssistantError(err instanceof Error ? err.message : 'Could not revert suggestion');
+      } finally {
+        setApplyingMessageId(null);
+      }
+    },
+    [cancelPendingAutoSave, status, syncEditorNote, updateNote],
+  );
   const selStart = Math.max(0, Math.min(cursorSnapshot.start, text.length));
   const selEnd   = Math.max(selStart, Math.min(cursorSnapshot.end, text.length));
   const beforeCursor = text.slice(0, selStart);
   const afterCursor  = text.slice(selEnd);
+
+  const statusStamp =
+    noteId !== null ? (
+      <View
+        style={[
+          styles.statusStamp,
+          noteStatus === 'published' && styles.statusStampPosted,
+        ]}
+      >
+        <Text
+          style={[
+            styles.statusStampText,
+            noteStatus === 'published' && styles.statusStampTextPosted,
+          ]}
+        >
+          {noteStatus === 'published' ? 'POSTED' : 'DRAFT'}
+        </Text>
+      </View>
+    ) : null;
+
+  const saveStatusLabel = isSavingNote ? (
+    <Text style={styles.saveStatusText} accessibilityLiveRegion="polite">
+      Saving...
+    </Text>
+  ) : isNoteSaved ? (
+    <Text
+      style={[styles.saveStatusText, styles.saveStatusSaved]}
+      accessibilityLiveRegion="polite"
+    >
+      Saved
+    </Text>
+  ) : null;
 
   return (
     <KeyboardAvoidingView
@@ -691,204 +1045,312 @@ function VoiceStudio() {
         <View style={styles.headerActions}>
           <TouchableOpacity
             activeOpacity={0.75}
-            onPress={() => void persistDraft(true)}
-            disabled={!canSaveDraft}
-            hitSlop={8}
-            accessibilityLabel="Save as draft"
-            style={[
-              styles.draftBtn,
-              isDraftSaved && styles.draftBtnSaved,
-              !canSaveDraft && !isDraftSaved && !isSavingDraft && styles.draftBtnDisabled,
-            ]}
-          >
-            {isSavingDraft ? (
-              <>
-                <ActivityIndicator size="small" color={C.ink} />
-                <Text style={styles.draftBtnText}>Saving…</Text>
-              </>
-            ) : isDraftSaved ? (
-              <>
-                <Ionicons name="checkmark" size={14} color={C.bluePressed} />
-                <Text style={styles.draftBtnTextSaved}>Saved</Text>
-              </>
-            ) : (
-              <Text style={[styles.draftBtnText, !canSaveDraft && styles.disabledText]}>
-                Save draft
-              </Text>
-            )}
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            activeOpacity={0.75}
-            onPress={() => void handleShare()}
-            disabled={!canShare || shareLoading}
-            hitSlop={8}
-            accessibilityLabel="Share to LinkedIn"
-            style={[styles.shareBtn, (!canShare || shareLoading) && styles.shareBtnDisabled]}
-          >
-            {shareLoading
-              ? <ActivityIndicator size="small" color={C.linkedIn} />
-              : (
-                <>
-                  <Ionicons name="logo-linkedin" size={16} color={canShare ? C.linkedIn : C.muted} />
-                  <Text style={[styles.shareBtnText, !canShare && styles.disabledText]}>Share</Text>
-                </>
-              )
-            }
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            activeOpacity={0.75}
-            onPress={handleAccountPress}
-            hitSlop={8}
+            onPress={() => setAccountMenuVisible((prev) => !prev)}
+            hitSlop={6}
             accessibilityRole="button"
-            accessibilityLabel="Account options"
-            style={styles.avatarBtn}
+            accessibilityState={{ expanded: accountMenuVisible }}
+            accessibilityLabel={`Account menu for ${accountName}`}
+            style={styles.accountCapsule}
           >
-            {avatarUrl ? (
-              <Image source={{ uri: avatarUrl }} style={styles.avatarImg} />
-            ) : (
-              <Text style={styles.avatarInitial}>{accountInitial}</Text>
-            )}
+            <View style={styles.avatarCircle}>
+              {avatarUrl ? (
+                <Image source={{ uri: avatarUrl }} style={styles.avatarImg} />
+              ) : (
+                <Text style={styles.avatarInitial}>{accountInitial}</Text>
+              )}
+            </View>
+            <Text numberOfLines={1} style={styles.accountName}>
+              {accountName}
+            </Text>
+            <Ionicons
+              name={accountMenuVisible ? 'chevron-up' : 'chevron-down'}
+              size={14}
+              color={C.muted}
+            />
           </TouchableOpacity>
         </View>
       </View>
 
-      {/* ── Error banner ── */}
-      {error ? (
-        <View style={styles.errorBanner}>
-          <Text style={styles.errorBannerText}>{error}</Text>
-        </View>
-      ) : null}
-
-      {/* ── Transcript canvas ── */}
-      <ScrollView
-        style={styles.canvas}
-        contentContainerStyle={styles.canvasContent}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-      >
-        {/* Keep TextInput mounted so cursor selection survives hold-to-record */}
-        <TextInput
-          ref={inputRef}
-          style={[styles.textInput, isRecording && styles.hiddenInput]}
-          value={text}
-          onChangeText={(next) => {
-            textRef.current = next;
-            setText(next);
-            const clamp = Math.min(selectionRef.current.start, next.length);
-            if (next.length === 0) {
-              selectionRef.current = { start: 0, end: 0 };
-            } else if (selectionRef.current.start > next.length) {
-              selectionRef.current = { start: clamp, end: clamp };
-            }
-          }}
-          onSelectionChange={(e) => {
-            const sel = e.nativeEvent.selection;
-            selectionRef.current = sel;
-            setCursorSnapshot(sel);
-          }}
-          placeholder="Hold the mic button and speak."
-          placeholderTextColor={C.placeholder}
-          selectionColor={C.blueAccent}
-          cursorColor={C.blueAccent}
-          multiline
-          scrollEnabled={false}
-          textAlignVertical="top"
-          returnKeyType="default"
-          blurOnSubmit={false}
-          editable={!isBusy}
+      {activeView === 'list' ? (
+        <NotesBrowser
+          notes={notesList}
+          activeTab={notesTab}
+          onTabChange={setNotesTab}
+          selectedNoteId={noteId}
+          onSelectNote={(n) => void handleSelectNote(n)}
+          onDeleteNote={handleDeleteNote}
+          onNewNote={() => void handleNewNote()}
+          deletingNoteId={deleteNoteMutation.isPending ? deleteNoteMutation.variables ?? null : null}
+          isLoading={notesQuery.isLoading}
+          errorMessage={notesError}
+          onRetry={() => void notesQuery.refetch()}
+          bottomInset={insets.bottom}
         />
+      ) : (
+        <>
+          {/* ── Document Bar ── */}
+          <View style={styles.folioStrip}>
+            <View style={styles.folioLeft}>
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => void handleBackToList()}
+                disabled={isBusy}
+                accessibilityRole="button"
+                accessibilityLabel="Back to notes list"
+                style={styles.notesTrigger}
+              >
+                <Ionicons name="chevron-back" size={18} color={C.ink} />
+                <Text style={styles.notesTriggerText}>Notes</Text>
+              </TouchableOpacity>
+              {statusStamp}
+              {saveStatusLabel}
+            </View>
 
-        {/* Inline recording view showing blue audiowave at exact cursor position */}
-        {isRecording ? (
-          text ? (
-            <Text style={styles.textInput}>
-              {beforeCursor}
-              <AudioWave level={audioLevel} />
-              {afterCursor}
-            </Text>
-          ) : (
-            <Text style={styles.textInput}>
-              <AudioWave level={audioLevel} />
-              <Text style={styles.recordingPlaceholder}> Listening… release to transcribe.</Text>
-            </Text>
-          )
-        ) : null}
-      </ScrollView>
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={() => void handleShare()}
+              disabled={!canShare || shareLoading}
+              hitSlop={6}
+              accessibilityLabel="Share to LinkedIn"
+              style={[styles.shareBtn, (!canShare || shareLoading) && styles.shareBtnDisabled]}
+            >
+              {shareLoading
+                ? <ActivityIndicator size="small" color={C.linkedIn} />
+                : (
+                  <>
+                    <Ionicons name="logo-linkedin" size={16} color={canShare ? C.linkedIn : C.muted} />
+                    <Text style={[styles.shareBtnText, !canShare && styles.disabledText]}>Share</Text>
+                  </>
+                )
+              }
+            </TouchableOpacity>
+          </View>
 
-      {/* ── Action dock ── */}
-      <View style={[styles.dock, { paddingBottom: insets.bottom + 16 }]}>
-        {/* Copy */}
-        <TouchableOpacity
-          activeOpacity={0.75}
-          style={[styles.dockSecondary, !canCopy && styles.dockSecondaryDisabled]}
-          onPress={() => void copyText()}
-          disabled={!canCopy}
-          hitSlop={8}
-          accessibilityLabel="Copy transcript"
-        >
-          <Ionicons name="copy-outline" size={18} color={canCopy ? C.ink : C.muted} />
-          <Text style={[styles.dockSecondaryText, !canCopy && styles.disabledText]}>
-            Copy
-          </Text>
-        </TouchableOpacity>
+          {/* ── Error banner ── */}
+          {error ? (
+            <View style={styles.errorBanner}>
+              <Text style={styles.errorBannerText}>{error}</Text>
+            </View>
+          ) : null}
 
-        {/* Hold-to-record rounded mic button */}
+          {/* ── Transcript canvas ── */}
+          <View style={styles.canvasWrap}>
+            <ScrollView
+              style={styles.canvas}
+              contentContainerStyle={styles.canvasContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.titleSection}>
+                <TextInput
+                  style={styles.titleInput}
+                  value={title}
+                  onChangeText={(next) => {
+                    titleRef.current = next;
+                    setTitle(next);
+                  }}
+                  placeholder="Title"
+                  placeholderTextColor={C.placeholder}
+                  selectionColor={C.blueAccent}
+                  cursorColor={C.blueAccent}
+                  maxLength={512}
+                  returnKeyType="next"
+                  onSubmitEditing={() => inputRef.current?.focus()}
+                  editable={!isBusy}
+                  accessibilityLabel="Note title"
+                />
+              </View>
+
+              {/* Keep TextInput mounted so cursor selection survives hold-to-record */}
+              <TextInput
+                ref={inputRef}
+                style={[styles.textInput, (isRecording || isTranscribing) && styles.hiddenInput]}
+                value={text}
+                onChangeText={(next) => {
+                  textRef.current = next;
+                  setText(next);
+                  const clamp = Math.min(selectionRef.current.start, next.length);
+                  if (next.length === 0) {
+                    selectionRef.current = { start: 0, end: 0 };
+                  } else if (selectionRef.current.start > next.length) {
+                    selectionRef.current = { start: clamp, end: clamp };
+                  }
+                }}
+                onSelectionChange={(e) => {
+                  const sel = e.nativeEvent.selection;
+                  selectionRef.current = sel;
+                  setCursorSnapshot(sel);
+                }}
+                placeholder="Hold the mic button and speak."
+                placeholderTextColor={C.placeholder}
+                selectionColor={C.blueAccent}
+                cursorColor={C.blueAccent}
+                multiline
+                scrollEnabled={false}
+                textAlignVertical="top"
+                returnKeyType="default"
+                blurOnSubmit={false}
+                editable={!isBusy}
+              />
+
+              {/* Inline recording wave or transcribing dots at exact cursor position */}
+              {isRecording || isTranscribing ? (
+                <Text style={styles.textInput}>
+                  {text ? (
+                    <>
+                      {beforeCursor}
+                      {isRecording ? <AudioWave level={audioLevel} /> : <TranscribingDots />}
+                      {afterCursor}
+                    </>
+                  ) : (
+                    <>
+                      {isRecording ? <AudioWave level={audioLevel} /> : <TranscribingDots />}
+                      <Text style={styles.recordingPlaceholder}>
+                        {isRecording ? ' Listening… release to transcribe.' : ' Transcribing…'}
+                      </Text>
+                    </>
+                  )}
+                </Text>
+              ) : null}
+            </ScrollView>
+
+            <NoteAssistant
+              visible={assistantOpen}
+              onToggle={() => {
+                setAssistantError(null);
+                setAssistantOpen((prev) => !prev);
+              }}
+              onClose={() => setAssistantOpen(false)}
+              messages={activeChatMessages}
+              disabled={isBusy}
+              isSending={chatMutation.isPending}
+              applyingMessageId={applyingMessageId}
+              errorMessage={assistantError}
+              onSendMessage={handleSendAssistantMessage}
+              onApplySuggestion={handleApplySuggestion}
+              onRevertSuggestion={handleRevertSuggestion}
+            />
+          </View>
+
+          {/* ── Action dock ── */}
+          <View style={[styles.dock, { paddingBottom: insets.bottom + 16 }]}>
+            {/* Copy */}
+            <TouchableOpacity
+              activeOpacity={0.75}
+              style={[styles.dockSecondary, !canCopy && styles.dockSecondaryDisabled]}
+              onPress={() => void copyText()}
+              disabled={!canCopy}
+              hitSlop={8}
+              accessibilityLabel="Copy transcript"
+            >
+              <Ionicons name="copy-outline" size={18} color={canCopy ? C.ink : C.muted} />
+              <Text style={[styles.dockSecondaryText, !canCopy && styles.disabledText]}>
+                Copy
+              </Text>
+            </TouchableOpacity>
+
+            {/* Hold-to-record rounded mic button */}
+            <Pressable
+              onPressIn={() => void handlePressIn()}
+              onPressOut={handlePressOut}
+              disabled={status === 'transcribing'}
+              pressRetentionOffset={{ top: 40, left: 40, right: 40, bottom: 40 }}
+              accessibilityRole="button"
+              accessibilityLabel={
+                isRecording
+                  ? 'Release to transcribe'
+                  : status === 'transcribing'
+                  ? 'Transcribing'
+                  : 'Hold to speak'
+              }
+              style={[styles.micOuter, isRecording && styles.micOuterActive]}
+            >
+              <View
+                style={[
+                  styles.micButton,
+                  isRecording && styles.micButtonActive,
+                  status === 'transcribing' && styles.micButtonBusy,
+                ]}
+              >
+                {status === 'transcribing' ? (
+                  <ActivityIndicator color="#FFFFFF" size="small" />
+                ) : (
+                  <Ionicons name="mic" size={28} color="#FFFFFF" />
+                )}
+              </View>
+            </Pressable>
+
+            {/* Clear */}
+            <TouchableOpacity
+              activeOpacity={0.75}
+              style={[styles.dockSecondary, !canClear && styles.dockSecondaryDisabled]}
+              onPress={confirmClear}
+              disabled={!canClear}
+              hitSlop={8}
+              accessibilityLabel="Clear transcript"
+            >
+              <Ionicons name="trash-outline" size={18} color={canClear ? C.ink : C.muted} />
+              <Text style={[styles.dockSecondaryText, !canClear && styles.disabledText]}>
+                Clear
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* ── LinkedIn Preview Modal ── */}
+          <LinkedInModal
+            key={linkedInModalVisible ? 'open' : 'closed'}
+            visible={linkedInModalVisible}
+            initialContent={text}
+            onClose={() => setLinkedInModalVisible(false)}
+            onPublished={handleNotePublished}
+          />
+        </>
+      )}
+
+      {/* ── Account Dropdown Menu ── */}
+      <Modal
+        visible={accountMenuVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setAccountMenuVisible(false)}
+      >
         <Pressable
-          onPressIn={() => void handlePressIn()}
-          onPressOut={handlePressOut}
-          disabled={status === 'transcribing'}
-          pressRetentionOffset={{ top: 40, left: 40, right: 40, bottom: 40 }}
-          accessibilityRole="button"
-          accessibilityLabel={
-            isRecording
-              ? 'Release to transcribe'
-              : status === 'transcribing'
-              ? 'Transcribing'
-              : 'Hold to speak'
-          }
-          style={[styles.micOuter, isRecording && styles.micOuterActive]}
+          style={styles.menuBackdrop}
+          onPress={() => setAccountMenuVisible(false)}
+          accessibilityLabel="Close account menu"
         >
           <View
-            style={[
-              styles.micButton,
-              isRecording && styles.micButtonActive,
-              status === 'transcribing' && styles.micButtonBusy,
-            ]}
+            style={[styles.accountMenu, { top: insets.top + 60 }]}
+            onStartShouldSetResponder={() => true}
           >
-            {status === 'transcribing' ? (
-              <ActivityIndicator color="#FFFFFF" size="small" />
-            ) : (
-              <Ionicons name="mic" size={28} color="#FFFFFF" />
-            )}
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={handleOpenProfile}
+              accessibilityRole="menuitem"
+              accessibilityLabel="Profile"
+              style={styles.accountMenuItem}
+            >
+              <Ionicons name="person-outline" size={18} color={C.ink} />
+              <Text style={styles.accountMenuLabel}>Profile</Text>
+            </TouchableOpacity>
+
+            <View style={styles.accountMenuDivider} />
+
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={handleSignOut}
+              accessibilityRole="menuitem"
+              accessibilityLabel="Sign out"
+              style={styles.accountMenuItem}
+            >
+              <Ionicons name="log-out-outline" size={18} color={C.error} />
+              <Text style={[styles.accountMenuLabel, styles.accountMenuLabelDanger]}>
+                Sign out
+              </Text>
+            </TouchableOpacity>
           </View>
         </Pressable>
-
-        {/* Clear */}
-        <TouchableOpacity
-          activeOpacity={0.75}
-          style={[styles.dockSecondary, !canClear && styles.dockSecondaryDisabled]}
-          onPress={clearAll}
-          disabled={!canClear}
-          hitSlop={8}
-          accessibilityLabel="Clear transcript"
-        >
-          <Ionicons name="trash-outline" size={18} color={canClear ? C.ink : C.muted} />
-          <Text style={[styles.dockSecondaryText, !canClear && styles.disabledText]}>
-            Clear
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* ── LinkedIn Preview Modal ── */}
-      <LinkedInModal
-        key={linkedInModalVisible ? 'open' : 'closed'}
-        visible={linkedInModalVisible}
-        initialContent={text}
-        onClose={() => setLinkedInModalVisible(false)}
-        onPublished={handleDraftPublished}
-      />
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -905,6 +1367,54 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: C.surface,
   },
+  folioStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingVertical: 6,
+    minHeight: 48,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: C.rule,
+    backgroundColor: C.surface,
+    gap: 12,
+  },
+  folioLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flexShrink: 1,
+  },
+  notesTrigger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    minHeight: 44,
+    paddingRight: 6,
+  },
+  notesTriggerText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: C.ink,
+  },
+  statusStamp: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    backgroundColor: '#F1F5F9',
+  },
+  statusStampPosted: {
+    backgroundColor: '#EFF6FF',
+  },
+  statusStampText: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+    color: C.muted,
+  },
+  statusStampTextPosted: {
+    color: C.bluePressed,
+  },
 
   // Header
   header: {
@@ -919,56 +1429,93 @@ const styles = StyleSheet.create({
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 12,
   },
-  draftBtn: {
+  saveStatusText: {
+    fontSize: 13,
+    fontWeight: '500',
+    color: C.muted,
+  },
+  saveStatusSaved: {
+    color: C.bluePressed,
+    fontWeight: '600',
+  },
+  accountCapsule: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    gap: 8,
+    paddingLeft: 4,
+    paddingRight: 10,
+    paddingVertical: 4,
+    minHeight: 40,
+    maxWidth: 196,
     borderRadius: 999,
     borderWidth: 1,
     borderColor: C.rule,
     backgroundColor: C.surface,
   },
-  draftBtnSaved: {
-    borderColor: C.blueRing,
-    backgroundColor: '#EFF6FF',
+  menuBackdrop: {
+    flex: 1,
   },
-  draftBtnDisabled: {
-    opacity: 0.4,
+  accountMenu: {
+    position: 'absolute',
+    right: 20,
+    minWidth: 184,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: C.rule,
+    backgroundColor: C.surface,
+    paddingVertical: 4,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.08,
+    shadowRadius: 16,
+    elevation: 6,
   },
-  draftBtnText: {
-    fontSize: 13,
+  accountMenuItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 14,
+    minHeight: 44,
+  },
+  accountMenuLabel: {
+    fontSize: 15,
     fontWeight: '600',
     color: C.ink,
   },
-  draftBtnTextSaved: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: C.bluePressed,
+  accountMenuLabelDanger: {
+    color: C.error,
   },
-  avatarBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: C.rule,
+  accountMenuDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: C.rule,
+    marginHorizontal: 10,
+  },
+  avatarCircle: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     backgroundColor: '#EFF6FF',
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
   },
   avatarImg: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
   },
   avatarInitial: {
     fontSize: 13,
     fontWeight: '700',
     color: C.bluePressed,
+  },
+  accountName: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: C.ink,
+    flexShrink: 1,
   },
   brand: {
     fontSize: 20,
@@ -979,7 +1526,7 @@ const styles = StyleSheet.create({
   brandRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 10,
   },
   brandIcon: {
     width: 28,
@@ -989,9 +1536,9 @@ const styles = StyleSheet.create({
   shareBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
+    gap: 6,
+    paddingHorizontal: 14,
+    minHeight: 36,
     borderRadius: 999,
     borderWidth: 1,
     borderColor: C.linkedIn,
@@ -1007,12 +1554,32 @@ const styles = StyleSheet.create({
   },
 
   // Canvas
+  canvasWrap: {
+    flex: 1,
+    position: 'relative',
+  },
   canvas: {
     flex: 1,
   },
   canvasContent: {
     padding: 20,
+    paddingBottom: 92,
     flexGrow: 1,
+  },
+  titleSection: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: C.rule,
+    paddingBottom: 12,
+    marginBottom: 14,
+  },
+  titleInput: {
+    fontSize: 22,
+    lineHeight: 28,
+    fontWeight: '700',
+    color: C.ink,
+    letterSpacing: -0.3,
+    paddingTop: 0,
+    paddingBottom: 0,
   },
   textInput: {
     flex: 1,
@@ -1049,6 +1616,23 @@ const styles = StyleSheet.create({
     width: 2.5,
     height: 16,
     borderRadius: 2,
+    backgroundColor: C.blueAccent,
+  },
+
+  // Inline transcribing dots
+  dotsBox: {
+    height: 18,
+    paddingHorizontal: 3,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    transform: [{ translateY: 2 }],
+  },
+  dot: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
     backgroundColor: C.blueAccent,
   },
 

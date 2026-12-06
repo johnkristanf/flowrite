@@ -9,11 +9,14 @@ async function requireAccessToken(): Promise<string> {
   return token;
 }
 
-export function useLinkedInStatus(userId: string | undefined) {
+export function useLinkedInStatus(
+  userId: string | undefined,
+  options?: { enabled?: boolean },
+) {
   return useQuery({
     queryKey: ['linkedin', 'status', userId],
     queryFn: async () => linkedInApi.checkConnection(await requireAccessToken()),
-    enabled: false,
+    enabled: (options?.enabled ?? false) && Boolean(userId),
   });
 }
 
